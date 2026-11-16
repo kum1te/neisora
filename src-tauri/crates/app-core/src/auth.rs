@@ -1,0 +1,442 @@
+//! Framework-neutral rules for collecting a YouTube session.
+//!
+//! UI shells may host or import a session, but they must share the same origin
+//! allowlist and only persist cookies scoped to YouTube Music.
+
+/// Return whether a URL may be shown inside the restricted Google login surface.
+pub fn login_url_allowed(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port_or_known_default() == Some(443)
+        && (host == "google.com"
+            || host.ends_with(".google.com")
+            || host == "youtube.com"
+            || host.ends_with(".youtube.com"))
+}
+
+/// A cookie collected by a UI's restricted login surface.
+pub struct WebCookie<'a> {
+    pub domain: &'a str,
+    pub path: &'a str,
+    pub name: &'a str,
+    pub value: &'a str,
+    pub expires_unix: Option<i64>,
+    pub secure: bool,
+    pub http_only: bool,
+}
+
+#[cfg(target_os = "linux")]
+mod chromium;
+#[cfg(target_os = "linux")]
+pub use chromium::read_chromium_youtube_cookies;
+
+/// Serialize only YouTube cookies to the Netscape format consumed by `Api`.
+/// Invalid or unrelated cookies are discarded, including values that could
+/// inject additional cookie-file rows.
+pub fn youtube_cookies_to_netscape(cookies: &[WebCookie<'_>]) -> String {
+    let mut jar = "# Netscape HTTP Cookie File\n".to_owned();
+    for cookie in cookies.iter().take(256) {
+        let host = cookie.domain.trim_start_matches('.');
+        if !matches!(host, "youtube.com" | "music.youtube.com")
+            || cookie.name.is_empty()
+            || cookie.name.contains(['\t', '\r', '\n', ';'])
+            || cookie.path.is_empty()
+            || !cookie.path.starts_with('/')
+            || cookie.path.contains(['\t', '\r', '\n'])
+            || cookie.value.contains(['\t', '\r', '\n'])
+        {
+            continue;
+        }
+        let expires = cookie.expires_unix.unwrap_or(0);
+        jar.push_str(&format!(
+            "{}{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            if cookie.http_only { "#HttpOnly_" } else { "" },
+            cookie.domain,
+            if cookie.domain.starts_with('.') {
+                "TRUE"
+            } else {
+                "FALSE"
+            },
+            cookie.path,
+            if cookie.secure { "TRUE" } else { "FALSE" },
+            expires,
+            cookie.name,
+            cookie.value,
+        ));
+        if jar.len() > 1024 * 1024 {
+            break;
+        }
+    }
+    jar
+}
+
+/// Read YouTube cookies from Firefox's default Linux profile after an explicit
+/// user action. The database is opened read-only and its canonical path must
+/// remain inside one of Firefox's standard profile roots.
+#[cfg(target_os = "linux")]
+pub fn read_firefox_youtube_cookies(home: &std::path::Path) -> Result<String, String> {
+    use rusqlite::{Connection, OpenFlags};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let profile = firefox_default_profile(home).ok_or_else(|| {
+        "Не найден профиль Firefox по умолчанию. Войди в YouTube в Firefox и повтори импорт."
+            .to_owned()
+    })?;
+    let cookie_file = profile.join("cookies.sqlite");
+    let canonical_file = std::fs::canonicalize(&cookie_file)
+        .map_err(|_| "Не удалось открыть хранилище cookies Firefox".to_owned())?;
+    if !canonical_file.starts_with(&profile) {
+        return Err("Хранилище cookies находится за пределами профиля Firefox".into());
+    }
+    if std::fs::metadata(&canonical_file)
+        .map(|metadata| metadata.len() > 128 * 1024 * 1024)
+        .unwrap_or(true)
+    {
+        return Err("Хранилище cookies Firefox превышает допустимый размер".into());
+    }
+
+    let connection = Connection::open_with_flags(
+        canonical_file,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| "Не удалось открыть хранилище cookies Firefox".to_owned())?;
+    connection
+        .busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(|_| "Хранилище cookies Firefox занято".to_owned())?;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let mut statement = connection
+        .prepare(
+            "SELECT host, path, isSecure, expiry, name, value, isHttpOnly
+             FROM moz_cookies
+             WHERE lower(host) IN ('.youtube.com', 'youtube.com', '.music.youtube.com', 'music.youtube.com')
+               AND length(host) <= 512 AND length(path) <= 4096
+               AND length(name) <= 512 AND length(value) <= 4096
+               AND (expiry = 0 OR expiry > ?1)
+             LIMIT 256",
+        )
+        .map_err(|_| "В Firefox не найдено совместимое хранилище cookies".to_owned())?;
+    let rows = statement
+        .query_map([now], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, bool>(6)?,
+            ))
+        })
+        .map_err(|_| "Не удалось прочитать cookies Firefox".to_owned())?;
+    let rows = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "Не удалось прочитать cookies Firefox".to_owned())?;
+    if rows.is_empty() {
+        return Err("В профиле Firefox не найдены действующие cookies YouTube".into());
+    }
+    let cookies = rows
+        .iter()
+        .map(|row| WebCookie {
+            domain: &row.0,
+            path: &row.1,
+            secure: row.2,
+            expires_unix: Some(row.3),
+            name: &row.4,
+            value: &row.5,
+            http_only: row.6,
+        })
+        .collect::<Vec<_>>();
+    Ok(youtube_cookies_to_netscape(&cookies))
+}
+
+#[cfg(target_os = "linux")]
+fn firefox_default_profile(home: &std::path::Path) -> Option<std::path::PathBuf> {
+    let canonical_home = std::fs::canonicalize(home).ok()?;
+    let roots = [
+        ".mozilla/firefox",
+        ".config/mozilla/firefox",
+        "snap/firefox/common/.mozilla/firefox",
+        ".var/app/org.mozilla.firefox/.mozilla/firefox",
+    ];
+    for relative_root in roots {
+        let Ok(root) = std::fs::canonicalize(home.join(relative_root)) else {
+            continue;
+        };
+        if !root.starts_with(&canonical_home) {
+            continue;
+        }
+        let config_path = root.join("profiles.ini");
+        let Ok(canonical_config_path) = std::fs::canonicalize(&config_path) else {
+            continue;
+        };
+        if !canonical_config_path.starts_with(&root)
+            || std::fs::metadata(&canonical_config_path)
+                .map(|metadata| metadata.len() > 64 * 1024)
+                .unwrap_or(true)
+        {
+            continue;
+        }
+        let Ok(config) = std::fs::read_to_string(canonical_config_path) else {
+            continue;
+        };
+        let Some(selected) = parse_firefox_default_path(&config) else {
+            continue;
+        };
+        let candidate = if selected.is_absolute() {
+            selected
+        } else {
+            root.join(selected)
+        };
+        let Ok(profile) = std::fs::canonicalize(candidate) else {
+            continue;
+        };
+        if !profile.starts_with(&root) || !profile.join("cookies.sqlite").is_file() {
+            continue;
+        }
+        let Ok(canonical_cookie_file) = std::fs::canonicalize(profile.join("cookies.sqlite"))
+        else {
+            continue;
+        };
+        if canonical_cookie_file.starts_with(&profile) {
+            return Some(profile);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn parse_firefox_default_path(config: &str) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+
+    let mut section = String::new();
+    let mut profile_default = None;
+    let mut install_default = None;
+    let mut path = None;
+    let mut relative = true;
+    let mut is_default = false;
+
+    let finish = |section: &str,
+                  path: Option<String>,
+                  relative: bool,
+                  is_default: bool,
+                  profile_default: &mut Option<(PathBuf, bool)>,
+                  install_default: &mut Option<PathBuf>| {
+        let Some(path) = path else { return };
+        if section.starts_with("Profile") && is_default {
+            *profile_default = Some((PathBuf::from(path), relative));
+        } else if section.starts_with("Install") {
+            *install_default = Some(PathBuf::from(path));
+        }
+    };
+
+    for line in config.lines().map(str::trim) {
+        if line.starts_with('[') && line.ends_with(']') {
+            finish(
+                &section,
+                path.take(),
+                relative,
+                is_default,
+                &mut profile_default,
+                &mut install_default,
+            );
+            section = line[1..line.len() - 1].to_owned();
+            relative = true;
+            is_default = false;
+        } else if let Some((key, value)) = line.split_once('=') {
+            match key.trim() {
+                "Path" => path = Some(value.trim().to_owned()),
+                "Default" if section.starts_with("Install") => {
+                    install_default = Some(PathBuf::from(value.trim()));
+                }
+                "IsRelative" => relative = value.trim() != "0",
+                "Default" => is_default = value.trim() == "1",
+                _ => {}
+            }
+        }
+    }
+    finish(
+        &section,
+        path,
+        relative,
+        is_default,
+        &mut profile_default,
+        &mut install_default,
+    );
+
+    // Firefox Install sections store a profile-relative path. A Profile section
+    // may instead designate an absolute path with IsRelative=0.
+    install_default.or_else(|| {
+        let (path, relative) = profile_default?;
+        (relative || path.is_absolute()).then_some(path)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_accepts_only_https_google_and_youtube_origins() {
+        for raw in [
+            "https://accounts.google.com/",
+            "https://music.youtube.com/",
+            "https://www.youtube.com/",
+        ] {
+            assert!(login_url_allowed(&raw.parse().unwrap()), "{raw}");
+        }
+        for raw in [
+            "http://accounts.google.com/",
+            "https://accounts.google.com.evil.org/",
+            "https://user@accounts.google.com/",
+            "https://accounts.google.com:8443/",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ] {
+            assert!(!login_url_allowed(&raw.parse().unwrap()), "{raw}");
+        }
+    }
+
+    #[test]
+    fn cookie_serialization_scopes_domains_and_rejects_row_injection() {
+        let cookies = [
+            WebCookie {
+                domain: ".youtube.com",
+                path: "/",
+                name: "SAPISID",
+                value: "synthetic-secret",
+                expires_unix: Some(1_900_000_000),
+                secure: true,
+                http_only: true,
+            },
+            WebCookie {
+                domain: "google.com",
+                path: "/",
+                name: "SID",
+                value: "foreign",
+                expires_unix: None,
+                secure: true,
+                http_only: true,
+            },
+            WebCookie {
+                domain: "music.youtube.com",
+                path: "/",
+                name: "BAD\nINJECTED",
+                value: "value",
+                expires_unix: None,
+                secure: true,
+                http_only: false,
+            },
+        ];
+        assert_eq!(
+            youtube_cookies_to_netscape(&cookies),
+            "# Netscape HTTP Cookie File\n#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1900000000\tSAPISID\tsynthetic-secret\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn firefox_default_profile_parser_prefers_install_section() {
+        let config = "[Profile0]\nName=old\nIsRelative=1\nPath=Profiles/old\nDefault=1\n\n[InstallABC]\nDefault=Profiles/current.default-release\n";
+        assert_eq!(
+            parse_firefox_default_path(config).unwrap(),
+            std::path::PathBuf::from("Profiles/current.default-release")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn firefox_import_reads_only_active_youtube_rows_from_synthetic_profile() {
+        use rusqlite::Connection;
+
+        let root = std::env::temp_dir().join(format!(
+            "neisora-firefox-fixture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = root.join("home");
+        let profile = home.join(".mozilla/firefox/fixture.default-release");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(
+            home.join(".mozilla/firefox/profiles.ini"),
+            "[InstallTEST]\nDefault=fixture.default-release\n",
+        )
+        .unwrap();
+        let database = Connection::open(profile.join("cookies.sqlite")).unwrap();
+        database
+            .execute_batch(
+                "CREATE TABLE moz_cookies (
+                    host TEXT, path TEXT, isSecure INTEGER, expiry INTEGER,
+                    name TEXT, value TEXT, isHttpOnly INTEGER
+                 );",
+            )
+            .unwrap();
+        database
+            .execute(
+                "INSERT INTO moz_cookies VALUES (?1, '/', 1, 0, ?2, ?3, 1)",
+                (".youtube.com", "SAPISID", "synthetic-session"),
+            )
+            .unwrap();
+        database
+            .execute(
+                "INSERT INTO moz_cookies VALUES (?1, '/', 1, 0, ?2, ?3, 1)",
+                (".google.com", "SID", "must-not-export"),
+            )
+            .unwrap();
+        database.close().unwrap();
+
+        let jar = read_firefox_youtube_cookies(&home).unwrap();
+        assert!(jar.contains("SAPISID\tsynthetic-session"));
+        assert!(!jar.contains("must-not-export"));
+        assert_eq!(std::fs::read_dir(&profile).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn firefox_import_rejects_cookie_database_symlink_escape() {
+        use rusqlite::Connection;
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "neisora-firefox-symlink-fixture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = root.join("home");
+        let firefox_root = home.join(".mozilla/firefox");
+        let profile = firefox_root.join("fixture.default-release");
+        let outside = root.join("outside.sqlite");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(
+            firefox_root.join("profiles.ini"),
+            "[InstallTEST]\nDefault=fixture.default-release\n",
+        )
+        .unwrap();
+        let database = Connection::open(&outside).unwrap();
+        database
+            .execute_batch(
+                "CREATE TABLE moz_cookies (
+                    host TEXT, path TEXT, isSecure INTEGER, expiry INTEGER,
+                    name TEXT, value TEXT, isHttpOnly INTEGER
+                 );",
+            )
+            .unwrap();
+        drop(database);
+        symlink(&outside, profile.join("cookies.sqlite")).unwrap();
+
+        assert!(read_firefox_youtube_cookies(&home).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

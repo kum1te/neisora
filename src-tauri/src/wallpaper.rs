@@ -165,6 +165,83 @@ pub async fn path() -> Result<PathBuf, String> {
     Err("Не удалось определить обои этого рабочего стола".into())
 }
 
+/// Compatibility decoder for builds that have not enabled `native-avif`.
+#[cfg(not(feature = "native-avif"))]
+pub async fn avif_theme(path: PathBuf) -> Result<crate::appearance::Theme, String> {
+    let path = std::fs::canonicalize(path).map_err(|_| "Файл обоев недоступен")?;
+    if !path.is_file()
+        || !path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("avif"))
+        || std::fs::metadata(&path)
+            .map_err(|_| "Не удалось прочитать файл обоев")?
+            .len()
+            > 64 * 1024 * 1024
+    {
+        return Err("Некорректный AVIF-файл обоев".into());
+    }
+    let converter =
+        crate::runtime::resolve("magick").or_else(|_| crate::runtime::resolve("convert"))?;
+    let mut command = tokio::process::Command::new(converter);
+    command
+        .args([
+            "-limit", "memory", "128MiB", "-limit", "map", "128MiB", "-limit", "disk", "0",
+            "-limit", "thread", "1", "-limit", "time", "5",
+        ])
+        .arg(format!("avif:{}[0]", path.display()))
+        .args([
+            "-thumbnail",
+            "64x64!",
+            "-colors",
+            "8",
+            "-depth",
+            "8",
+            "-format",
+            "%c",
+            "histogram:info:-",
+        ])
+        .kill_on_drop(true);
+    let output = crate::process::output(command, Duration::from_secs(6), 256 * 1024).await?;
+    if !output.status.success() {
+        return Err("Не удалось извлечь цвета AVIF-обоев".into());
+    }
+    let mut best = None;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let count = line
+            .trim()
+            .split(':')
+            .next()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(1.0);
+        let Some(hex) = line
+            .split_whitespace()
+            .find(|s| s.starts_with('#') && s.len() >= 7)
+        else {
+            continue;
+        };
+        let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&hex[1..3], 16),
+            u8::from_str_radix(&hex[3..5], 16),
+            u8::from_str_radix(&hex[5..7], 16),
+        ) else {
+            continue;
+        };
+        let hi = r.max(g).max(b) as f64;
+        let lo = r.min(g).min(b) as f64;
+        if hi < 45.0 || lo > 235.0 {
+            continue;
+        }
+        let score = count.sqrt() * ((hi - lo) / 255.0 + 0.1);
+        if best.as_ref().is_none_or(|(old, _)| score > *old) {
+            best = Some((score, [r, g, b]));
+        }
+    }
+    Ok(crate::appearance::theme_from_color(
+        best.map(|(_, rgb)| rgb).unwrap_or([180, 180, 190]),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

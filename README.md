@@ -62,7 +62,7 @@ sudo dnf install ./neisora-1.0.0-1.x86_64.rpm
 sudo pacman -U ./neisora-1.0.0-1-x86_64.pkg.tar.zst
 ```
 
-AppImage includes mpv, Python and the GUI libraries. Native packages install the required system dependencies; the portable archive also needs system libraries. Node.js and yt-dlp are pinned and included. ImageMagick is optional for wallpaper colors. See [Linux requirements and troubleshooting](docs/LINUX.md).
+AppImage includes mpv, Python and the GUI libraries. Native packages install the required system dependencies; the portable archive also needs system libraries. Node.js and yt-dlp are pinned and included. Common wallpaper formats are sampled in-process; ImageMagick is only needed for AVIF wallpapers. See [Linux requirements and troubleshooting](docs/LINUX.md).
 
 ### Windows x64
 

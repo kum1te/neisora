@@ -12,6 +12,11 @@ export function applyTheme(theme: Theme) {
   for (const [key, color] of Object.entries({ accent: theme.accent, bg: theme.background, surface: theme.surface, text: theme.text })) root.style.setProperty(`--${key}`, color);
   const hex = theme.accent.slice(1);
   const [r,g,b] = [0,2,4].map(n => parseInt(hex.slice(n,n+2),16));
+  // Give the glass backdrop a richer version of the palette's hue. Controls
+  // retain the exact chosen accent; neutral palettes keep a neutral backdrop.
+  const hi = Math.max(r,g,b), lo = Math.min(r,g,b), chroma = hi-lo;
+  const hue = chroma === 0 ? 0 : (hi === r ? (g-b)/chroma : hi === g ? (b-r)/chroma+2 : (r-g)/chroma+4)*60;
+  root.style.setProperty('--ambient', chroma < 12 ? theme.accent : `hsl(${hue} 72% 60%)`);
   root.style.setProperty('--on-accent', .2126*r + .7152*g + .0722*b > 145 ? '#18151d' : '#ffffff');
   root.style.setProperty('--muted', `color-mix(in srgb, ${theme.text} 48%, ${theme.surface})`);
 }

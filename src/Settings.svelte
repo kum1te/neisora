@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Check, LogIn, LogOut, LoaderCircle, UserRound, Moon } from 'lucide-svelte';
   import AudioOutputs from './AudioOutputs.svelte';
+  import ListeningSync from './ListeningSync.svelte';
   import Diagnostics from './Diagnostics.svelte';
   import MusicFolders from './MusicFolders.svelte';
   import Appearance from './Appearance.svelte';
@@ -19,6 +20,7 @@
     <div class="account-actions"><button class="primary" onclick={onlogin}><LogIn size={16}/>{status?.authenticated ? 'Обновить вход' : 'Войти через Google'}</button>{#if status?.authenticated}<button class="secondary disconnect-button" onclick={onlogout}><LogOut size={15}/>Отключить аккаунт</button>{/if}</div>
     {#if status?.browser.length}<details class="browser-import"><summary>Подключить вход из браузера</summary><p>Сначала войди в YouTube Music в браузере, затем выбери его здесь.</p><div class="browser-buttons">{#each status.browser as browser}<button class="secondary" disabled={authBusy} onclick={() => onimport(browser)}>{#if authBusy}<LoaderCircle size={14} class="spin"/>{/if}{browser[0].toUpperCase() + browser.slice(1)}</button>{/each}</div></details>{/if}
     <p class="account-privacy">Сессия хранится на этом компьютере. Пароль вводится на странице Google.</p>
+    <ListeningSync authenticated={status?.authenticated??false}/>
   </section>
   <section class="settings-section sleep-settings"><div class="settings-section-heading"><span class="settings-symbol"><Moon size={22}/></span><div><h2>Таймер сна</h2><p>{sleepState.mode==='track'?'После текущего трека':sleepState.deadlineMs?`До ${new Date(sleepState.deadlineMs).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'})}`:'Остановить музыку через время или после трека'}</p></div></div><button class="secondary" onclick={onsleep}>Настроить таймер</button></section>
   <AudioOutputs/>

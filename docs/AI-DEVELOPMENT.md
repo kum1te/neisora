@@ -18,21 +18,32 @@ Use the versions in `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.loc
 and `src-tauri/tauri.conf.json`; a README badge may describe the published stable
 version while the working tree is a newer candidate.
 
-Svelte 5 renders a custom interface. Rust makes YouTube Music requests and controls
-an external mpv process over local IPC. The ordinary playback path does not embed
-the YouTube web application. A separate restricted webview handles Google login.
+Svelte 5 and Tauri are still the shipped desktop shell. The Slint candidate is
+now a first-class `neisora-native` member of the Rust workspace. Tauri-independent domain
+services live in `neisora-core`, and playback is in the Tauri-independent
+`neisora-player` crate. Tauri still owns the production shell, event adapters and
+desktop integration. The ordinary playback path does not embed the YouTube web
+application. A separate restricted webview handles Google login.
+The Linux native candidate now has a separate `neisora-login` GTK/WebKit helper.
+The maintainer explicitly permits additional processes during login; ordinary
+native playback must remain in one process. The helper uses ephemeral browser
+storage and sends only filtered YouTube cookies over a bounded parent pipe.
+Keep its process-group cleanup, session generation checks and isolation from
+application IPC. Real Google login and descendant cleanup are not yet verified.
 
 | Area | Main files | Contract |
 | --- | --- | --- |
-| App state / navigation | `src/App.svelte` | One authoritative queue and current track; native playback is asynchronous. |
-| Radio / queue edits | `src/queue.ts`, `src-tauri/src/api.rs`, `model.rs` | Preserve YouTube context, occurrence identity and manual additions. |
-| Playback / recovery | `src-tauri/src/player.rs`, `src/SeekBar.svelte` | Validate inputs, cancel superseded work, confirm mpv opened audio. |
-| Session restore | `src/session.ts`, `src-tauri/src/session.rs` | Native private checkpoint is authoritative; restore paused. |
-| Lyrics | `lyrics.rs`, `karaoke.rs`, `src/ExpandedPlayer.svelte` | Timings come from actual providers/files, never estimated word durations. |
-| Local collection | `local_music.rs`, `src/LocalLibrary.svelte` | Opaque local IDs, bounded images, safe roots and file watcher cleanup. |
+| App state / navigation | `src/App.svelte`; `src-tauri/crates/native-shell/src/main.rs`; `src-tauri/crates/player-core/src/queue_owner.rs` | Svelte remains the production queue owner; the first-class Slint native shell routes provider playback, manual queue edits, checkpoint restore and its synthetic slice through the Rust owner. Keep one owner per shell and bind EOF to the active player generation. |
+| Radio / queue edits | `src/queue.ts`, `src-tauri/crates/app-core/src/queue.rs`, `api.rs`, `model.rs` | Preserve YouTube context, occurrence identity and manual additions. Rust transformations are prepared for the native shell; Svelte remains the production queue owner until parity and integration are complete. |
+| Application services | `src-tauri/crates/app-core` | Tauri-independent YouTube API/session, response models, library and playlist mutations, lyrics/catalog, local music indexing, history/session, appearance preferences and native wallpaper sampling, bounded network helpers, and private storage. Native shells should depend on this crate directly. |
+| Login/session bridge | `src-tauri/crates/app-core/src/auth.rs`, `api.rs`, `src-tauri/src/main.rs` | Keep login URL policy and YouTube cookie filtering shared across shells. Bind imports to the current session generation; sign-out must invalidate account requests, playback queues, and checkpoints. Linux Firefox and Chromium-family imports use read-only Rust/SQLite access; Chromium key material is read from Secret Service only on an explicit import action. Other-platform Chromium imports still use the existing helper. Unix shells share the core profile lock. Tauri still owns the isolated Google webview; full native login and its process-tree behavior are not migrated yet. |
+| Playback / recovery | `src-tauri/crates/player-core/src/player.rs`, `player_events.rs`, `queue_owner.rs`, `sleep_timer.rs`, `youtube_extractor.rs`, `src-tauri/crates/youtube-challenge`, `src/SeekBar.svelte` | Validate inputs, bind extraction to account/playback generations, confirm audio opened, and never pass an unresolved signature to mpv. The `neisora-player` crate has no Tauri dependency; shells adapt framework-neutral events to their UI contracts. |
+| Session restore | `src/session.ts`, `src-tauri/crates/app-core/src/session.rs` | Native private checkpoint is authoritative; restore paused. |
+| Lyrics | `src-tauri/crates/app-core/src/lyrics.rs`, `karaoke.rs`, `src/ExpandedPlayer.svelte` | Timings come from actual providers/files, never estimated word durations. |
+| Local collection | `src-tauri/crates/app-core/src/local_music.rs`, `src/LocalLibrary.svelte` | Opaque local IDs, bounded images, safe roots and file watcher cleanup. |
 | Media integration | `media.rs` and Windows adapters | Metadata changes should signal immediately without panel polling. |
 | Graphics | `src/Visualizer.svelte`, `visualizerRenderer.ts`, `visualizer.rs` | Display resolution, GPU path, loss recovery, explicit lifecycle. |
-| Privacy / desktop actions | `diagnostics.rs`, `sharing.rs`, `desktop_actions.rs` | No raw private data in reports; construct allowed service links. |
+| Privacy / desktop actions | `src-tauri/crates/app-core/src/diagnostics.rs`, `sharing.rs`, `desktop_actions.rs` | No raw private data in reports; construct allowed service links. |
 | Packaging | `tools/prepare-*.py`, `tools/install.sh`, CI | Package exact helpers/licenses, test the actual installed artifact. |
 
 New features may add files; locate their commands and tests rather than assuming
@@ -79,6 +90,37 @@ Keep the entry-ID/file-loaded confirmation and bounded timeouts. Network recover
 must remain limited per playback generation, preserve position and avoid restarting
 another track. Treat local file failure separately from remote stream failure.
 
+On Linux, run the backend suite with the optional in-process transport when
+changing shared playback behavior:
+
+```sh
+cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-mpv
+```
+
+The experimental native YouTube extractor is separate from the playback
+backend. Its `native-extractor` feature embeds the pinned yt-dlp-ejs challenge
+bundle in QuickJS-NG; JavaScript runs without host I/O bindings and has bounded
+input, memory, stack and execution time. Keep yt-dlp as a fallback until the
+native path passes real public-player fixtures and disposable-session parity.
+For extractor or challenge changes, run:
+
+```sh
+cargo test --locked --manifest-path src-tauri/Cargo.toml --features native-extractor
+cargo test --locked --manifest-path src-tauri/crates/youtube-challenge/Cargo.toml
+```
+
+The initial Tauri-independent service crate is a workspace member. Run its
+fixtures independently when changing API, model, library, playlist, network or
+private-storage behavior:
+
+```sh
+cargo test --locked --manifest-path src-tauri/Cargo.toml -p neisora-core
+```
+
+It exercises libmpv through the existing local JSON IPC contract. This feature
+embeds audio; it does not make the current Tauri/WebKit desktop shell
+single-process.
+
 Rapid seeks are serialized and the newest target wins. Test actual mpv position,
 not only the slider. Stream URLs expire; do not persist them in sessions or reuse
 one forever. A prefetched URL alone does not implement gapless playback.
@@ -92,6 +134,16 @@ Audio device changes belong to mpv's native output configuration. Device IDs are
 not executable arguments or arbitrary IPC property names. Enumerate actual devices,
 validate selection, serialize changes and preserve the desired device across a
 temporary fallback. Do not change the system-wide default sink in app tests.
+
+## YouTube listening feedback
+
+Read [LISTENING-SYNC.md](LISTENING-SYNC.md) before editing the reporter. Listening
+comes from native mpv progress bound to both its entry ID and playback generation.
+Never count prefetch, seek distance, buffering, paused restoration or local files.
+Keep account/preference cancellation, bounded queues, exact stats host/path checks,
+no redirects and no signed URLs/cookies in logs or persisted sessions. Sending a
+report is distinct from proving a recommendation change. Use the loopback TLS
+fixture instead of writing synthetic listens into a real account.
 
 ## Lyrics and interface behavior
 
@@ -111,6 +163,14 @@ scroll loop on native momentum. Cancel RAF promptly at the target and on interac
 Release listeners, observers, timeouts and WebGL resources on unmount/hidden views.
 A hidden workspace can be compositor-throttled: its FPS is not an active-window
 benchmark. Xvfb/software rendering is not proof of hardware acceleration.
+
+The optional frosted interface is scoped by `data-appearance="frosted"` on the
+document root in `src/frosted.css`. Classic remains the default for existing
+profiles; interface style is independent of the selected/custom/wallpaper palette.
+Keep rollback complete and retain responsive player controls and queue virtualization.
+Backdrop sampling belongs only to the static shell panels, never each scrolling
+card or an animated full-window layer. Verify both styles; WebKit's WebDriver
+snapshot can stall on backdrop filters, so use an isolated display capture for previews.
 
 In Svelte components, avoid a local variable named `state` alongside `$state`: the
 store shorthand can shadow the rune. Use a descriptive name such as `outputState`.

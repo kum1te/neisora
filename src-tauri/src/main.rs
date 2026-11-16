@@ -1,35 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-mod api;
-mod appearance;
-mod audio_output;
-mod catalog;
 mod desktop_actions;
-mod diagnostics;
-mod history;
+mod folder_dialog;
 mod instance;
-mod karaoke;
-mod library;
-mod local_music;
-mod lyric_choices;
-mod lyrics;
 mod media;
-mod model;
-mod mpv_ipc;
-mod network;
-mod platform;
-mod player;
-mod playlists;
-mod process;
-mod runtime;
-mod session;
-mod sharing;
-mod sleep_timer;
-mod visualizer;
 mod wallpaper;
 
 use api::Api;
 use model::{Feed, Queue};
-use player::Player;
+use neisora_core::{
+    api, appearance, catalog, diagnostics, history, karaoke, local_music, lyric_choices, lyrics,
+    model, platform, playlists, session, sharing,
+};
+use neisora_player::{
+    audio_output, listening, player_events, process, runtime, sleep_timer, Player,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
@@ -37,7 +21,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder
 
 struct Backend {
     api: Api,
-    player: Player,
+    player: Arc<Player>,
     appearance: appearance::Appearance,
     lyrics: lyrics::LyricsCache,
     lyric_choices: lyric_choices::Store,
@@ -47,6 +31,7 @@ struct Backend {
     session: session::Session,
     sleep: Arc<sleep_timer::SleepTimer>,
     media: media::Media,
+    folder_dialog: tokio::sync::Mutex<()>,
     local: Arc<local_music::LocalMusic>,
 }
 type BackendState<'a> = State<'a, Arc<Backend>>;
@@ -60,18 +45,6 @@ fn release_login(window: &tauri::WebviewWindow) {
         webview.inner().terminate_web_process();
     });
     let _ = window.destroy();
-}
-
-fn login_url_allowed(url: &reqwest::Url) -> bool {
-    let host = url.host_str().unwrap_or_default();
-    url.scheme() == "https"
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.port_or_known_default() == Some(443)
-        && (host == "google.com"
-            || host.ends_with(".google.com")
-            || host == "youtube.com"
-            || host.ends_with(".youtube.com"))
 }
 
 #[derive(Serialize)]
@@ -339,7 +312,21 @@ async fn set_appearance(
 }
 #[tauri::command]
 async fn wallpaper_theme(state: BackendState<'_>) -> Result<appearance::Theme, String> {
-    state.appearance.wallpaper_theme().await
+    let path = wallpaper::path().await?;
+    #[cfg(feature = "native-avif")]
+    {
+        state.appearance.wallpaper_theme(path).await
+    }
+    #[cfg(not(feature = "native-avif"))]
+    if path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("avif"))
+    {
+        wallpaper::avif_theme(path).await
+    } else {
+        state.appearance.wallpaper_theme(path).await
+    }
 }
 #[tauri::command]
 fn share_link(target: sharing::Target) -> Result<String, String> {
@@ -381,19 +368,15 @@ fn clear_diagnostics(state: BackendState<'_>) {
     state.player.diagnostics.clear();
 }
 #[tauri::command]
-async fn audio_outputs(
-    state: BackendState<'_>,
-    app: AppHandle,
-) -> Result<audio_output::Snapshot, String> {
-    state.player.audio_outputs(&app).await
+async fn audio_outputs(state: BackendState<'_>) -> Result<audio_output::Snapshot, String> {
+    state.player.audio_outputs().await
 }
 #[tauri::command]
 async fn set_audio_output(
     name: String,
     state: BackendState<'_>,
-    app: AppHandle,
 ) -> Result<audio_output::Snapshot, String> {
-    state.player.set_audio_output(&app, name).await
+    state.player.set_audio_output(name).await
 }
 #[tauri::command]
 async fn get_sleep_timer(state: BackendState<'_>) -> Result<sleep_timer::Snapshot, String> {
@@ -405,7 +388,9 @@ async fn set_sleep_timer(
     state: BackendState<'_>,
     app: AppHandle,
 ) -> Result<sleep_timer::Snapshot, String> {
-    state.sleep.set(&app, request).await
+    let snapshot = state.sleep.set(request).await?;
+    let _ = app.emit("sleep-timer-state", snapshot.clone());
+    Ok(snapshot)
 }
 #[tauri::command]
 async fn playback_session(state: BackendState<'_>) -> Result<Option<String>, String> {
@@ -424,16 +409,10 @@ async fn play(
     position: Option<f64>,
     automatic: Option<bool>,
     state: BackendState<'_>,
-    app: AppHandle,
 ) -> Result<(), String> {
     let result = state
         .player
-        .play(
-            &app,
-            id,
-            position.unwrap_or(0.0),
-            automatic.unwrap_or(false),
-        )
+        .play(id, position.unwrap_or(0.0), automatic.unwrap_or(false))
         .await;
     state
         .player
@@ -494,6 +473,17 @@ async fn playlist_change(
     state.api.playlist_change(change).await
 }
 #[tauri::command]
+async fn listening_sync(state: BackendState<'_>) -> Result<listening::Status, String> {
+    Ok(state.player.listening.status())
+}
+#[tauri::command]
+async fn set_listening_sync(
+    enabled: bool,
+    state: BackendState<'_>,
+) -> Result<listening::Status, String> {
+    state.player.listening.set_enabled(enabled).await
+}
+#[tauri::command]
 async fn listening_history(state: BackendState<'_>) -> Result<Vec<history::Entry>, String> {
     Ok(state.history.list().await)
 }
@@ -542,11 +532,10 @@ async fn choose_music_folder(
     state: BackendState<'_>,
 ) -> Result<bool, String> {
     let _dialog = state
-        .local
         .folder_dialog
         .try_lock()
         .map_err(|_| "Выбор папки уже открыт")?;
-    if let Some(path) = local_music::choose_folder(window).await? {
+    if let Some(path) = folder_dialog::choose(window).await? {
         state.local.add_folder(path)?;
         Ok(true)
     } else {
@@ -568,7 +557,6 @@ async fn play_local(
     position: Option<f64>,
     automatic: Option<bool>,
     state: BackendState<'_>,
-    app: AppHandle,
 ) -> Result<(), String> {
     let path = state
         .player
@@ -577,7 +565,6 @@ async fn play_local(
     let result = state
         .player
         .play_local(
-            &app,
             id,
             path,
             position.unwrap_or(0.0),
@@ -605,7 +592,8 @@ async fn local_lyrics(id: String, state: BackendState<'_>) -> Result<lyrics::Lyr
 #[tauri::command]
 async fn logout(state: BackendState<'_>, app: AppHandle) -> Result<(), String> {
     state.api.logout().await?;
-    state.sleep.set(&app, sleep_timer::Request::Off {}).await?;
+    let timer = state.sleep.set(sleep_timer::Request::Off {}).await?;
+    let _ = app.emit("sleep-timer-state", timer);
     state.session.save(None).await?;
     state.player.clear().await;
     state.player.diagnostics.clear();
@@ -631,18 +619,48 @@ async fn import_browser(browser: String, state: BackendState<'_>) -> Result<(), 
         return Err("Этот браузер не поддерживается".into());
     }
     let generation = state.api.session_generation();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let path = state.api.directory.join(format!(
-        "browser-session-{}-{stamp}.tmp",
-        std::process::id()
-    ));
-    api::private_write(&path, b"")?;
-    let _temporary = api::PrivateTempFile(path.clone());
-    // Read only on an explicit UI action. Only YouTube cookies are exported, never the browser's entire cookie jar.
-    let script = r#"
+    #[cfg(target_os = "linux")]
+    if browser == "firefox" {
+        let home = dirs::home_dir().ok_or("Не найден домашний каталог")?;
+        let read = tokio::task::spawn_blocking(move || {
+            neisora_core::auth::read_firefox_youtube_cookies(&home)
+        });
+        let raw = tokio::select! {
+            result = read => result.map_err(|_| "Не удалось прочитать профиль Firefox".to_owned())??,
+            _ = state.api.session_changed(generation) => return Err("Вход отменён: сессия изменилась".into()),
+        };
+        state.api.save_cookies_if_current(&raw, generation).await?;
+        state.player.clear().await;
+        state.player.diagnostics.clear();
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let home = dirs::home_dir().ok_or("Не найден домашний каталог")?;
+        let read = neisora_core::auth::read_chromium_youtube_cookies(&home, &browser);
+        let raw = tokio::select! {
+            result = read => result?,
+            _ = state.api.session_changed(generation) => return Err("Вход отменён: сессия изменилась".into()),
+        };
+        state.api.save_cookies_if_current(&raw, generation).await?;
+        state.player.clear().await;
+        state.player.diagnostics.clear();
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = state.api.directory.join(format!(
+            "browser-session-{}-{stamp}.tmp",
+            std::process::id()
+        ));
+        api::private_write(&path, b"")?;
+        let _temporary = api::PrivateTempFile(path.clone());
+        // Read only on an explicit UI action. Only YouTube cookies are exported, never the browser's entire cookie jar.
+        let script = r#"
 import os, sys, http.cookiejar
 sys.path.insert(0, sys.argv[3])
 from yt_dlp.cookies import extract_cookies_from_browser
@@ -654,29 +672,30 @@ for c in source:
         target.set_cookie(c)
 target.save(ignore_discard=True, ignore_expires=True)
 "#;
-    let mut cmd = runtime::command("python3")?;
-    cmd.args(["-c", script, &browser])
-        .arg(&path)
-        .arg(runtime::resolve("yt-dlp")?)
-        .kill_on_drop(true);
-    let result = tokio::select! {
-        result=crate::process::output(cmd, std::time::Duration::from_secs(40), 256 * 1024)=>result,
-        _=state.api.session_changed(generation)=>return Err("Вход отменён: сессия изменилась".into())
-    };
-    match result {
-        Ok(output) if output.status.success() => {
-            let raw = tokio::fs::read_to_string(&path)
-                .await
-                .map_err(|e| e.to_string())?;
-            let _ = tokio::fs::remove_file(path).await;
-            state.api.save_cookies_if_current(&raw, generation).await?;
-            state.player.clear().await;
-            state.player.diagnostics.clear();
-            Ok(())
-        }
-        _ => {
-            let _ = tokio::fs::remove_file(path).await;
-            Err("Не удалось импортировать сессию. Войди в YouTube Music в выбранном браузере. Для Chromium может понадобиться разблокированный системный кошелёк.".into())
+        let mut cmd = runtime::command("python3")?;
+        cmd.args(["-c", script, &browser])
+            .arg(&path)
+            .arg(runtime::resolve("yt-dlp")?)
+            .kill_on_drop(true);
+        let result = tokio::select! {
+            result=process::output(cmd, std::time::Duration::from_secs(40), 256 * 1024)=>result,
+            _=state.api.session_changed(generation)=>return Err("Вход отменён: сессия изменилась".into())
+        };
+        match result {
+            Ok(output) if output.status.success() => {
+                let raw = tokio::fs::read_to_string(&path)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let _ = tokio::fs::remove_file(path).await;
+                state.api.save_cookies_if_current(&raw, generation).await?;
+                state.player.clear().await;
+                state.player.diagnostics.clear();
+                Ok(())
+            }
+            _ => {
+                let _ = tokio::fs::remove_file(path).await;
+                Err("Не удалось импортировать сессию. Войди в YouTube Music в выбранном браузере. Для Chromium может понадобиться разблокированный системный кошелёк.".into())
+            }
         }
     }
 }
@@ -694,7 +713,7 @@ async fn open_login(app: AppHandle, state: BackendState<'_>) -> Result<(), Strin
         .user_agent(api::UA)
         .on_navigation(move |url| {
             let host = url.host_str().unwrap_or_default();
-            let allowed = login_url_allowed(url);
+            let allowed = neisora_core::auth::login_url_allowed(url);
             if allowed && host == "music.youtube.com" {
                 let app = handle.clone();
                 tauri::async_runtime::spawn(async move {
@@ -707,13 +726,16 @@ async fn open_login(app: AppHandle, state: BackendState<'_>) -> Result<(), Strin
                         if backend.api.session_generation() != expected { return; }
                         let Some(w) = app.get_webview_window("login") else { return; };
                         let Ok(cookies) = w.cookies_for_url("https://music.youtube.com".parse().unwrap()) else { continue; };
-                        let mut jar = "# Netscape HTTP Cookie File\n".to_owned();
-                        for c in cookies {
-                            let domain = c.domain().unwrap_or("music.youtube.com");
-                            if !["youtube.com", "music.youtube.com"].contains(&domain.trim_start_matches('.')) { continue; }
-                            let expiry = c.expires_datetime().map(|d| d.unix_timestamp().to_string()).unwrap_or_else(|| "0".into());
-                            jar.push_str(&format!("{}{}\t{}\t{}\t{}\t{}\t{}\t{}\n", if c.http_only().unwrap_or(false) { "#HttpOnly_" } else { "" }, domain, if domain.starts_with('.') { "TRUE" } else { "FALSE" }, c.path().unwrap_or("/"), if c.secure().unwrap_or(false) { "TRUE" } else { "FALSE" }, expiry, c.name(), c.value()));
-                        }
+                        let cookies = cookies.iter().map(|cookie| neisora_core::auth::WebCookie {
+                            domain: cookie.domain().unwrap_or("music.youtube.com"),
+                            path: cookie.path().unwrap_or("/"),
+                            name: cookie.name(),
+                            value: cookie.value(),
+                            expires_unix: cookie.expires_datetime().map(|date| date.unix_timestamp()),
+                            secure: cookie.secure().unwrap_or(false),
+                            http_only: cookie.http_only().unwrap_or(false),
+                        }).collect::<Vec<_>>();
+                        let jar = neisora_core::auth::youtube_cookies_to_netscape(&cookies);
                         let Ok(saved) = backend.api.save_cookies_if_current(&jar, expected).await else { continue; };
                         expected = saved;
                         if backend.api.browse(serde_json::json!({"browseId":"FEmusic_mixed_for_you"})).await.is_ok()
@@ -731,8 +753,34 @@ async fn open_login(app: AppHandle, state: BackendState<'_>) -> Result<(), Strin
     Ok(())
 }
 
+#[cfg(all(feature = "native-mpv", target_os = "linux"))]
+fn native_mpv_probe() -> Result<(), String> {
+    let engine = neisora_mpv_engine::Engine::new(&[("ao", "null"), ("vo", "null")])?;
+    let paused = engine.get_property("pause")? == neisora_mpv_engine::Value::Bool(true);
+    println!(
+        "{}",
+        serde_json::json!({"check":"native_mpv_in_process","paused":paused})
+    );
+    Ok(())
+}
+
 fn main() {
     runtime::configure_graphics();
+    if std::env::args().any(|arg| arg == "--native-mpv-probe") {
+        #[cfg(all(feature = "native-mpv", target_os = "linux"))]
+        {
+            if let Err(error) = native_mpv_probe() {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        #[cfg(not(all(feature = "native-mpv", target_os = "linux")))]
+        {
+            eprintln!("--native-mpv-probe requires a Linux build with --features native-mpv");
+            std::process::exit(2);
+        }
+    }
     if std::env::args().any(|a| a == "--probe") {
         let result = tokio::runtime::Runtime::new().unwrap().block_on(probe());
         if let Err(e) = result {
@@ -788,6 +836,75 @@ fn main() {
             app.manage(instance);
             let api = Api::new(directory.clone()).map_err(std::io::Error::other)?;
             let sleep = Arc::new(sleep_timer::SleepTimer::default());
+            let player = Arc::new(Player::new(directory.clone(), sleep.clone(), api.clone()));
+            let player_for_start = player.clone();
+            if let Some(mut events) = player.events.take_receiver() {
+                let event_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    use player_events::PlayerEvent;
+                    use tauri::Emitter;
+                    while let Some(event) = events.recv().await {
+                        if matches!(&event, PlayerEvent::AudioDevicesChanged) {
+                            use tauri::Manager;
+                            if let Some(state) = event_app.try_state::<Arc<Backend>>() {
+                                if let Err(error) = state.player.reconcile_audio().await {
+                                    state.player.events.publish(PlayerEvent::Error(error));
+                                }
+                            }
+                            continue;
+                        }
+                        let (name, payload) = match event {
+                            PlayerEvent::State(value) => (
+                                "player-state",
+                                serde_json::to_value(value).unwrap_or(Value::Null),
+                            ),
+                            PlayerEvent::AudioOutput(value) => (
+                                "audio-output-state",
+                                serde_json::to_value(value).unwrap_or(Value::Null),
+                            ),
+                            PlayerEvent::AudioLevel(value) => (
+                                "audio-level",
+                                serde_json::to_value(value).unwrap_or(Value::Null),
+                            ),
+                            PlayerEvent::TrackEnded { .. } => ("track-ended", Value::Null),
+                            PlayerEvent::Error(value) => (
+                                "player-error",
+                                serde_json::to_value(value).unwrap_or(Value::Null),
+                            ),
+                            PlayerEvent::StreamError(value) => (
+                                "player-stream-error",
+                                serde_json::to_value(value).unwrap_or(Value::Null),
+                            ),
+                            PlayerEvent::SleepTimerState(value) => (
+                                "sleep-timer-state",
+                                serde_json::to_value(value).unwrap_or(Value::Null),
+                            ),
+                            PlayerEvent::SleepTimerFired => ("sleep-timer-fired", Value::Null),
+                            PlayerEvent::ListeningSync(value) => (
+                                "listening-sync",
+                                serde_json::to_value(value).unwrap_or(Value::Null),
+                            ),
+                            PlayerEvent::AudioDevicesChanged => unreachable!(),
+                        };
+                        let _ = event_app.emit(name, payload);
+                    }
+                });
+            }
+            let local = Arc::new(local_music::LocalMusic::new(directory.clone()));
+            let mut local_events = local.subscribe_updates();
+            let local_for_start = local.clone();
+            // `start` schedules its watcher loop with tokio::spawn; Tauri setup itself is synchronous.
+            tauri::async_runtime::spawn(async move {
+                local_for_start.start();
+            });
+            let local_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) =
+                    local_events.recv().await
+                {
+                    let _ = local_app.emit("local-library-updated", ());
+                }
+            });
             app.manage(Arc::new(Backend {
                 api,
                 appearance: appearance::Appearance::new(directory.clone()),
@@ -799,13 +916,13 @@ fn main() {
                 session: session::Session::new(directory.clone()),
                 sleep: sleep.clone(),
                 media: media::Media::default(),
-                local: Arc::new(local_music::LocalMusic::new(directory.clone())),
-                player: Player::new(directory, sleep.clone()),
+                folder_dialog: tokio::sync::Mutex::new(()),
+                local,
+                player,
             }));
-            sleep.start(app.handle().clone());
-            app.state::<Arc<Backend>>()
-                .local
-                .start(app.handle().clone());
+            tauri::async_runtime::spawn(async move {
+                player_for_start.start();
+            });
             app.state::<Arc<Backend>>()
                 .media
                 .start(app.handle().clone());
@@ -849,6 +966,8 @@ fn main() {
             library,
             save_collection,
             playlist_change,
+            listening_sync,
+            set_listening_sync,
             listening_history,
             record_history,
             clear_history,
@@ -999,7 +1118,19 @@ async fn probe() -> Result<(), String> {
     }
     if std::env::args().any(|a| a == "--features") {
         let appearance = appearance::Appearance::new(directory.clone());
-        let theme = appearance.wallpaper_theme().await?;
+        let path = wallpaper::path().await?;
+        #[cfg(feature = "native-avif")]
+        let theme = appearance.wallpaper_theme(path).await?;
+        #[cfg(not(feature = "native-avif"))]
+        let theme = if path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("avif"))
+        {
+            wallpaper::avif_theme(path).await?
+        } else {
+            appearance.wallpaper_theme(path).await?
+        };
         println!(
             "{}",
             json!({"check":"wallpaper","accent":theme.accent,"background":theme.background})
@@ -1054,7 +1185,11 @@ async fn probe() -> Result<(), String> {
         );
     }
     if std::env::args().any(|a| a == "--audio") {
-        let player = Player::new(directory, Arc::new(sleep_timer::SleepTimer::default()));
+        let player = Player::new(
+            directory,
+            Arc::new(sleep_timer::SleepTimer::default()),
+            api.clone(),
+        );
         let start = std::time::Instant::now();
         let url = player.resolve(&q.items[q.selected].id).await?;
         let cold_ms = start.elapsed().as_millis();
@@ -1102,26 +1237,5 @@ mod security_tests {
         assert_eq!(iter.next(), None);
         assert_eq!(value.array_iter_str().unwrap().last(), Some("last"));
         assert_eq!(value.array_iter_str().unwrap().nth_back(1), Some("二"));
-    }
-    use super::*;
-    #[test]
-    fn login_accepts_only_https_google_and_youtube_origins() {
-        for url in [
-            "https://accounts.google.com/",
-            "https://music.youtube.com/",
-            "https://www.youtube.com/",
-        ] {
-            assert!(login_url_allowed(&url.parse().unwrap()));
-        }
-        for url in [
-            "http://accounts.google.com/",
-            "https://accounts.google.com.evil.org/",
-            "https://user@accounts.google.com/",
-            "https://accounts.google.com:8443/",
-            "file:///etc/passwd",
-            "javascript:alert(1)",
-        ] {
-            assert!(!login_url_allowed(&url.parse().unwrap()));
-        }
     }
 }

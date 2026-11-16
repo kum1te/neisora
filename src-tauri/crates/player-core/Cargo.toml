@@ -1,0 +1,34 @@
+[package]
+name = "neisora-player"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[features]
+default = []
+native-mpv = ["dep:neisora-mpv-engine"]
+native-extractor = ["dep:neisora-youtube-challenge", "neisora-core/native-extractor"]
+native-only-extractor = ["native-extractor"]
+
+[dependencies]
+base64 = "0.22"
+libc = "0.2"
+neisora-core = { path = "../app-core" }
+neisora-mpv-engine = { path = "../mpv-engine", optional = true }
+neisora-youtube-challenge = { path = "../youtube-challenge", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

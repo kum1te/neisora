@@ -47,6 +47,8 @@ python3 tools/sleep_queue_check.py
 python3 tools/sharing_diagnostics_check.py
 python3 tools/radio_skip_check.py
 python3 tools/lyrics_output_check.py
+python3 tools/listening_sync_check.py
+python3 tools/appearance_style_check.py
 app_pid=$(python3 - <<'PY'
 import os
 from pathlib import Path

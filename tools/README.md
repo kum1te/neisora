@@ -1,6 +1,9 @@
 # Инструменты разработки
 
 - `install.sh` — локальная установка launcher, desktop entry и иконок.
+- `install-native.py` — установка извлечённого native-кандидата (`--bundle DIR`, `--prefix PATH`, `--profile production|preview`); входит в новый архив как `install.py`. Версии сохраняются отдельно, переключение бинарника атомарное, процессы не перезапускаются. Установленная команда — `neisora-native`; preview создаёт отдельный пункт меню и не заменяет launcher действующего приложения.
+- `package-native.py` — release-сборка Rust/Slint и архив нативного кандидата для текущего Linux-хоста: `python3 tools/package-native.py`. Результат в `release/`, без установки и публикации; внутри инструкции по профилю, desktop-файл, значок, лицензии и контрольная сумма. Нужны системные libmpv и libdav1d. Совместимость с другими дистрибутивами не заявляется.
+- `benchmark-native-extractor.py` — сравнение pinned yt-dlp и native stream startup на публичном ID, с временными профилями и без вывода signed URL.
 - `regression.py` — поведенческие проверки интерфейса в WebKit через tauri-driver.
 - `security.py` — отрицательные проверки IPC, XSS и CSP в изолированном профиле после `regression.py`.
 - `artwork_check.py` — подбор обложки без задержки воспроизведения, один запрос на трек и сохранение оригинала при ошибке картинки.

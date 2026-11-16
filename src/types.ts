@@ -20,7 +20,7 @@ export interface LyricLine { time: number; text: string; words?: LyricWord[] }
 export interface Lyrics { lines: LyricLine[]; plain: string; source: string; synced: boolean }
 export interface Theme { id: string; name: string; accent: string; background: string; surface: string; text: string }
 export interface VisualizerPreferences { mode: 'off' | 'ribbon' | 'rings' | 'waves'; intensity: number; speed: number }
-export interface Preferences { selected: string; custom: Theme[]; followWallpaper: boolean; visualizer: VisualizerPreferences }
+export interface Preferences { interfaceStyle?: 'classic' | 'frosted'; selected: string; custom: Theme[]; followWallpaper: boolean; visualizer: VisualizerPreferences }
 export interface AppearanceState { preferences: Preferences; wallpaper: Theme | null }
 
 export interface SleepTimerState {mode:'off'|'track'|'minutes';deadlineMs:number|null}

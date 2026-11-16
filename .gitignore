@@ -2,6 +2,7 @@ node_modules
 .pnpm-store/
 dist/
 src-tauri/target/
+**/target/
 src-tauri/gen/
 __pycache__/
 artifacts/

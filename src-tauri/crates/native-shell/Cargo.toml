@@ -1,0 +1,36 @@
+[package]
+name = "neisora-native"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+build = "build.rs"
+
+[dependencies]
+neisora-core = { path = "../app-core", features = ["native-avif"] }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+arboard = "=3.7.0"
+dirs = "5"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+rfd = { version = "=0.17.2", default-features = false, features = ["xdg-portal"] }
+neisora-player = { path = "../player-core", features = ["native-mpv", "native-only-extractor"] }
+slint = { version = "=1.18.1", default-features = false, features = [
+    "std",
+    "backend-winit",
+    "unstable-winit-030",
+    "renderer-femtovg",
+    "renderer-software",
+    "accessibility",
+    "compat-1-18",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+ashpd = { version = "=0.11.1", default-features = false, features = ["tokio"] }
+dbus = "=0.9.12"
+dbus-crossroads = "=0.5.3"
+
+[build-dependencies]
+slint-build = "=1.18.1"

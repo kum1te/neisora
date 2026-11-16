@@ -598,6 +598,7 @@
     const theme = preferences.followWallpaper && wallpaper ? wallpaper
       : [...presets, ...preferences.custom].find(t => t.id === preferences.selected) ?? presets[0];
     applyTheme(theme);
+    document.documentElement.dataset.appearance = preferences.interfaceStyle ?? 'classic';
   });
   let appearanceRequest = 0;
   async function saveAppearance(next: Preferences) {
