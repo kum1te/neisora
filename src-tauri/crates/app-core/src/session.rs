@@ -1,7 +1,11 @@
 //! Bounded private playback checkpoint, independent of WebKit's delayed storage flush.
 use crate::model::Queue;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use sha1::{Digest, Sha1};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Weak},
+};
 use tokio::sync::Mutex;
 const MAX_BYTES: usize = 3_000_000;
 const ITEM_LIMIT: usize = 2000;
@@ -28,17 +32,18 @@ pub fn checkpoint(
             .min(queue.items.len().saturating_sub(ITEM_LIMIT))
     };
     let items: Vec<_> = if dynamic {
-        std::iter::once(queue.items[index].clone())
+        std::iter::once(&queue.items[index])
             .chain(
                 queue.items[index + 1..]
                     .iter()
-                    .filter(|item| item.manual || item.source.as_deref() == Some("local"))
-                    .cloned(),
+                    .filter(|item| item.manual || item.source.as_deref() == Some("local")),
             )
             .take(ITEM_LIMIT)
             .collect()
     } else {
-        queue.items[first..(first + ITEM_LIMIT).min(queue.items.len())].to_vec()
+        queue.items[first..(first + ITEM_LIMIT).min(queue.items.len())]
+            .iter()
+            .collect()
     };
     let selected = if dynamic { 0 } else { index - first };
     let partial = !dynamic
@@ -54,22 +59,9 @@ pub fn checkpoint(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     });
-    let mut saved_queue = queue.clone();
-    saved_queue.title = queue.title.chars().take(300).collect();
-    saved_queue.items = items;
-    saved_queue.selected = selected;
-    saved_queue.continuation = None;
-    saved_queue.context = json!({"restored":true,"restoredPartial":partial,"playlistId":radio_id});
-    let bounded = |value: f64| {
-        if value.is_finite() && (0.0..=604800.0).contains(&value) {
-            value
-        } else {
-            0.0
-        }
-    };
     let raw = json!({
         "version": 1,
-        "queue": saved_queue,
+        "queue": {"title":queue.title.chars().take(300).collect::<String>(),"items":items,"selected":selected,"dynamic":dynamic,"shuffled":queue.shuffled},
         "position": bounded(position),
         "duration": bounded(duration),
         "radioId": radio_id,
@@ -79,9 +71,23 @@ pub fn checkpoint(
     clean(&raw).map(Some)
 }
 
+fn bounded(value: f64) -> f64 {
+    if (0.0..=604800.0).contains(&value) {
+        value
+    } else {
+        0.0
+    }
+}
+
+struct Saved {
+    queue: Weak<Queue>,
+    index: usize,
+    fingerprint: String,
+}
+
 pub struct Session {
     path: PathBuf,
-    gate: Mutex<()>,
+    gate: Mutex<Option<Saved>>,
 }
 fn clean(raw: &str) -> Result<String, String> {
     if raw.len() > MAX_BYTES {
@@ -164,7 +170,7 @@ impl Session {
     pub fn new(directory: PathBuf) -> Self {
         Self {
             path: directory.join("playback-session.json"),
-            gate: Mutex::new(()),
+            gate: Mutex::new(None),
         }
     }
     pub async fn read(&self) -> Option<String> {
@@ -173,11 +179,77 @@ impl Session {
         if size > MAX_BYTES as u64 {
             return None;
         }
-        clean(&std::fs::read_to_string(&self.path).ok()?).ok()
+        let raw = std::fs::read_to_string(&self.path).ok()?;
+        let path = self.position_path();
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() <= 256) {
+            if let Some(point) = std::fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            {
+                if point["fingerprint"] == format!("{:x}", Sha1::digest(raw.as_bytes()))
+                    && ["position", "duration"]
+                        .iter()
+                        .all(|k| point[*k].as_f64().is_some_and(|v| bounded(v) == v))
+                {
+                    let mut data: Value = serde_json::from_str(&raw).ok()?;
+                    if let Some(map) = data.as_object_mut() {
+                        for key in ["position", "duration"] {
+                            map.insert(key.into(), point[key].clone());
+                        }
+                        if let Ok(result) = clean(&data.to_string()) {
+                            return Some(result);
+                        }
+                    }
+                }
+            }
+        }
+        clean(&raw).ok()
+    }
+    fn position_path(&self) -> PathBuf {
+        self.path.with_file_name("playback-position.json")
+    }
+    fn invalidate(&self) -> Result<(), String> {
+        match std::fs::remove_file(self.position_path()) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    // A weak reference neither retains the tracks nor forces a deep copy on
+    // mutation. Arc::make_mut dissociates it even for an in-place queue edit.
+    pub async fn save_native(
+        &self,
+        queue: &Arc<Queue>,
+        index: usize,
+        position: f64,
+        duration: f64,
+    ) -> Result<(), String> {
+        let mut saved = self.gate.lock().await;
+        let identity = Arc::downgrade(queue);
+        if let Some(last) = saved
+            .as_ref()
+            .filter(|s| s.index == index && s.queue.ptr_eq(&identity))
+        {
+            let delta = json!({"fingerprint":last.fingerprint,"position":bounded(position),"duration":bounded(duration)});
+            return crate::api::private_write(&self.position_path(), delta.to_string().as_bytes());
+        }
+        let raw =
+            checkpoint(queue, index, position, duration)?.ok_or("Некорректная позиция очереди")?;
+        *saved = None;
+        self.invalidate()?;
+        crate::api::private_write(&self.path, raw.as_bytes())?;
+        *saved = Some(Saved {
+            queue: identity,
+            index,
+            fingerprint: format!("{:x}", Sha1::digest(raw.as_bytes())),
+        });
+        Ok(())
     }
     pub async fn save(&self, raw: Option<String>) -> Result<(), String> {
         let raw = raw.map(|s| clean(&s)).transpose()?;
-        let _guard = self.gate.lock().await;
+        let mut saved = self.gate.lock().await;
+        *saved = None;
+        self.invalidate()?;
         match raw {
             Some(raw) => crate::api::private_write(&self.path, raw.as_bytes()),
             None => match std::fs::remove_file(&self.path) {
@@ -272,6 +344,33 @@ mod tests {
         assert_eq!(saved["duration"], 0.0);
         assert_eq!(saved["partial"], true);
         assert_eq!(saved["queue"]["shuffled"], true);
+    }
+    #[tokio::test]
+    async fn native_clock_is_bound_to_the_exact_saved_queue() {
+        let dir = std::env::temp_dir().join(format!("neisora-clock-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let store = Session::new(dir.clone());
+        let mut queue=Arc::new(serde_json::from_value::<Queue>(json!({"title":"Queue","items":[item("abcdefghijk",None,false)],"context":{},"selected":0,"dynamic":false})).unwrap());
+        store.save_native(&queue, 0, 1.0, 33.0).await.unwrap();
+        let base = std::fs::read(&store.path).unwrap();
+        store.save_native(&queue, 0, 12.0, 33.0).await.unwrap();
+        assert_eq!(base, std::fs::read(&store.path).unwrap());
+        let clock = std::fs::read(store.position_path()).unwrap();
+        assert!(clock.len() <= 256);
+        let read = || async {
+            serde_json::from_str::<Value>(&Session::new(dir.clone()).read().await.unwrap()).unwrap()
+        };
+        assert_eq!(read().await["position"], 12.0);
+        Arc::make_mut(&mut queue).title = "Different".into();
+        store.save_native(&queue, 0, 4.0, 33.0).await.unwrap();
+        assert!(!store.position_path().exists());
+        std::fs::write(store.position_path(), clock).unwrap();
+        assert_eq!(read().await["position"], 4.0);
+        std::fs::write(store.position_path(), b"{").unwrap();
+        assert_eq!(read().await["position"], 4.0);
+        store.save(None).await.unwrap();
+        assert!(!store.position_path().exists());
+        std::fs::remove_dir(dir).unwrap();
     }
     #[test]
     fn strips_commands_and_tokens_and_rejects_invalid_checkpoints() {

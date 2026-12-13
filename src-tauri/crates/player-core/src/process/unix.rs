@@ -36,6 +36,8 @@ fn kill(pid: u32) {
 }
 /// Linux also stops the direct helper when the app is killed without Rust cleanup.
 pub fn parent_death(cmd: &mut Command) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
     #[cfg(target_os = "linux")]
     {
         let parent = std::process::id() as libc::pid_t;

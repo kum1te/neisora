@@ -20,6 +20,52 @@ pub const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML,
 #[cfg(feature = "native-extractor")]
 pub const EXTRACTION_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 #[cfg(feature = "native-extractor")]
+const PRODUCER_UA: &str =
+    "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+
+/// Response and transport identity remain in memory; no signed URLs are exposed
+/// to UI models or persisted. The UA must follow the client that issued the URL.
+#[cfg(feature = "native-extractor")]
+pub struct ExtractionPlayer {
+    data: Value,
+    pub user_agent: &'static str,
+}
+#[cfg(feature = "native-extractor")]
+impl std::ops::Deref for ExtractionPlayer {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        &self.data
+    }
+}
+#[cfg(feature = "native-extractor")]
+#[derive(Clone, Copy)]
+enum PublicPlayerClient {
+    Vision,
+    Producer,
+}
+#[cfg(feature = "native-extractor")]
+impl PublicPlayerClient {
+    fn agent(self) -> &'static str {
+        match self {
+            Self::Vision => EXTRACTION_UA,
+            Self::Producer => PRODUCER_UA,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Vision => "101",
+            Self::Producer => "92",
+        }
+    }
+    fn version(self) -> &'static str {
+        match self {
+            Self::Vision => "1.02",
+            Self::Producer => "0.147.945",
+        }
+    }
+}
+
+#[cfg(feature = "native-extractor")]
 const PLAYER_SCRIPT_LIMIT: usize = 4 * 1024 * 1024;
 #[cfg(feature = "native-extractor")]
 const PLAYER_SCRIPT_TTL: Duration = Duration::from_secs(30 * 60);
@@ -63,9 +109,26 @@ pub fn extraction_player_payload(id: &str, signature_timestamp: Option<u64>) -> 
 }
 
 #[cfg(feature = "native-extractor")]
-fn build_extraction_player_request(
+fn producer_player_payload(id: &str, timestamp: Option<u64>) -> Option<Value> {
+    let mut payload = extraction_player_payload(id, timestamp)?;
+    payload["context"] = json!({"client":{
+        "clientName":"IOS_PRODUCER","clientVersion":"0.147.945","deviceMake":"Apple","deviceModel":"iPhone16,2",
+        "userAgent":PRODUCER_UA,"osName":"iPhone","osVersion":"18.3.2.22D82","hl":"en"
+    }});
+    Some(payload)
+}
+#[cfg(feature = "native-extractor")]
+fn needs_public_alternative(response: &Value) -> bool {
+    response["playabilityStatus"]["status"].as_str() == Some("LOGIN_REQUIRED")
+        && response["playabilityStatus"]["reason"]
+            .as_str()
+            .is_some_and(|s| s.to_lowercase().contains("not a bot"))
+}
+#[cfg(feature = "native-extractor")]
+fn build_extraction_player_request_for(
     client: &reqwest::Client,
     payload: &Value,
+    profile: PublicPlayerClient,
 ) -> reqwest::RequestBuilder {
     client
         .post(format!(
@@ -73,10 +136,17 @@ fn build_extraction_player_request(
         ))
         .header("Origin", EXTRACTION_ORIGIN)
         .header("Referer", format!("{EXTRACTION_ORIGIN}/"))
-        .header("User-Agent", EXTRACTION_UA)
-        .header("X-Youtube-Client-Name", "101")
-        .header("X-Youtube-Client-Version", "1.02")
+        .header("User-Agent", profile.agent())
+        .header("X-Youtube-Client-Name", profile.name())
+        .header("X-Youtube-Client-Version", profile.version())
         .json(payload)
+}
+#[cfg(all(test, feature = "native-extractor"))]
+fn build_extraction_player_request(
+    client: &reqwest::Client,
+    payload: &Value,
+) -> reqwest::RequestBuilder {
+    build_extraction_player_request_for(client, payload, PublicPlayerClient::Vision)
 }
 
 fn parse_ytcfg(html: &str) -> Option<(Value, Option<u64>)> {
@@ -100,6 +170,41 @@ fn parse_ytcfg(html: &str) -> Option<(Value, Option<u64>)> {
 }
 
 #[cfg(feature = "native-extractor")]
+fn player_script_hint(html: &str) -> Option<String> {
+    for (index, _) in html.match_indices("ytcfg.set(") {
+        let rest = &html[index + "ytcfg.set(".len()..];
+        let Some(Ok(config)) = serde_json::Deserializer::from_str(rest)
+            .into_iter::<Value>()
+            .next()
+        else {
+            continue;
+        };
+        let urls = config
+            .get("PLAYER_JS_URL")
+            .and_then(Value::as_str)
+            .into_iter()
+            .chain(
+                config["WEB_PLAYER_CONTEXT_CONFIGS"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|contexts| contexts.values())
+                    .filter_map(|context| context["jsUrl"].as_str()),
+            );
+        for raw in urls {
+            if raw.len() > 16 * 1024 {
+                continue;
+            }
+            if let Ok(url) = reqwest::Url::parse(ORIGIN).unwrap().join(raw) {
+                if trusted_player_script_url(&url) {
+                    return Some(url.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(feature = "native-extractor")]
 struct CachedPlayerScript {
     url: String,
     cached_at: Instant,
@@ -110,6 +215,8 @@ struct CachedInnertubeConfig {
     epoch: u64,
     context: Value,
     signature_timestamp: Option<u64>,
+    #[cfg(feature = "native-extractor")]
+    player_script_hint: Option<String>,
 }
 
 #[cfg(feature = "native-extractor")]
@@ -140,6 +247,7 @@ pub struct Api {
     cookie_updates: Arc<Mutex<()>>,
     pub(crate) playlist_updates: Arc<Mutex<()>>,
     session_epoch: Arc<AtomicU64>,
+    english: Arc<AtomicBool>,
     rejected: Arc<AtomicBool>,
     session_changes: Arc<Notify>,
 }
@@ -228,7 +336,47 @@ pub fn cleanup_temporary_files(directory: &std::path::Path, include_current: boo
     }
 }
 
+pub(crate) const COOKIE_JAR_LIMIT: usize = 1024 * 1024;
+
+fn read_cookie_jar(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > COOKIE_JAR_LIMIT as u64 {
+        return None;
+    }
+    let mut raw = String::new();
+    file.take(COOKIE_JAR_LIMIT as u64 + 1)
+        .read_to_string(&mut raw)
+        .ok()?;
+    (raw.len() <= COOKIE_JAR_LIMIT).then_some(raw)
+}
+
+pub(crate) fn valid_cookie_fields(name: &str, value: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_graphic() && !matches!(c, b';' | b'='))
+        && !value.bytes().any(|c| c.is_ascii_control() || c == b';')
+}
+
 pub fn cookie_header(netscape: &str) -> String {
+    if netscape.len() > COOKIE_JAR_LIMIT {
+        return String::new();
+    }
     let mut pairs = std::collections::BTreeMap::new();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -239,24 +387,24 @@ pub fn cookie_header(netscape: &str) -> String {
         if line.starts_with('#') {
             continue;
         }
-        let cols: Vec<_> = line.split('\t').collect();
-        if cols.len() < 7 {
+        let cols: Vec<_> = line.splitn(7, '\t').collect();
+        if cols.len() != 7 {
             continue;
         }
         let domain = cols[0].trim_start_matches('.');
         if domain != "youtube.com" && domain != "music.youtube.com" {
             continue;
         }
-        if !"/".starts_with(cols[2]) {
+        if cols[2] != "/" {
             continue;
         }
-        let expiry = cols[4].parse::<u64>().unwrap_or(0);
+        let Ok(expiry) = cols[4].parse::<u64>() else {
+            continue;
+        };
         if expiry > 0 && expiry <= now {
             continue;
         }
-        if cols[5].bytes().any(|c| c <= 32 || c == b';')
-            || cols[6].bytes().any(|c| c == b'\r' || c == b'\n')
-        {
+        if !valid_cookie_fields(cols[5], cols[6]) {
             continue;
         }
         pairs.insert(cols[5], cols[6]);
@@ -284,7 +432,7 @@ fn merge_cookies(raw: &str, headers: &[String]) -> String {
             continue;
         }
         let path = c.path().unwrap_or("/");
-        if !"/".starts_with(path) || c.value().contains(['\t', '\r', '\n']) {
+        if path != "/" || !valid_cookie_fields(c.name(), c.value()) {
             continue;
         }
         rows.retain(|row| {
@@ -296,11 +444,13 @@ fn merge_cookies(raw: &str, headers: &[String]) -> String {
         });
         let expiry = c
             .max_age()
-            .map(|age| now.unix_timestamp() + age.whole_seconds())
+            .map(|age| now.unix_timestamp().saturating_add(age.whole_seconds()))
             .or_else(|| c.expires_datetime().map(|t| t.unix_timestamp()))
             .unwrap_or(0);
         if (c.max_age().is_some_and(|age| age.whole_seconds() <= 0))
-            || (expiry > 0 && expiry <= now.unix_timestamp())
+            || (c.max_age().is_none()
+                && c.expires_datetime().is_some()
+                && expiry <= now.unix_timestamp())
         {
             continue;
         }
@@ -336,22 +486,25 @@ fn merge_cookies(raw: &str, headers: &[String]) -> String {
     format!("# Netscape HTTP Cookie File\n{}\n", rows.join("\n"))
 }
 
+const MOBILE_VERSION: &str = "7.21.50";
+
+fn auth_sid(cookie: &str) -> Option<&str> {
+    ["SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID"]
+        .into_iter()
+        .find_map(|name| {
+            cookie
+                .split("; ")
+                .filter_map(|p| p.split_once('='))
+                .find_map(|(k, v)| (k == name && !v.trim().is_empty()).then_some(v))
+        })
+}
+
 fn has_auth(cookie: &str) -> bool {
-    cookie.split("; ").any(|p| {
-        p.starts_with("SAPISID=")
-            || p.starts_with("__Secure-3PAPISID=")
-            || p.starts_with("__Secure-1PAPISID=")
-    })
+    auth_sid(cookie).is_some()
 }
 
 fn auth_header(cookie: &str) -> Option<String> {
-    let pairs: Vec<_> = cookie
-        .split("; ")
-        .filter_map(|p| p.split_once('='))
-        .collect();
-    let sid = ["SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID"]
-        .iter()
-        .find_map(|name| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| *v))?;
+    let sid = auth_sid(cookie)?;
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     let digest = Sha1::digest(format!("{timestamp} {sid} {ORIGIN}").as_bytes());
     Some(format!("SAPISIDHASH {timestamp}_{digest:x}"))
@@ -362,7 +515,7 @@ impl Api {
         std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
         crate::platform::private_directory(&directory).map_err(|e| e.to_string())?;
         cleanup_temporary_files(&directory, false);
-        let raw = std::fs::read_to_string(directory.join("cookies.txt")).unwrap_or_default();
+        let raw = read_cookie_jar(&directory.join("cookies.txt")).unwrap_or_default();
         let client = reqwest::Client::builder()
             .user_agent(UA)
             .https_only(true)
@@ -415,13 +568,15 @@ impl Api {
             cookie_updates: Arc::new(Mutex::new(())),
             playlist_updates: Arc::new(Mutex::new(())),
             session_epoch: Arc::new(AtomicU64::new(0)),
+            english: Arc::default(),
             rejected: Arc::new(AtomicBool::new(false)),
             session_changes: Arc::new(Notify::new()),
         })
     }
 
     pub async fn authenticated(&self) -> bool {
-        !self.rejected.load(Ordering::SeqCst) && has_auth(&self.cookie.read().await)
+        let cookie = self.cookie.read().await;
+        !self.rejected.load(Ordering::SeqCst) && has_auth(&cookie)
     }
 
     pub fn session_generation(&self) -> u64 {
@@ -449,11 +604,15 @@ impl Api {
         if self.session_epoch.load(Ordering::SeqCst) != expected {
             return Err("Вход отменён: сессия изменилась".into());
         }
+        // Acquire every async lock before changing disk, memory or the epoch.
+        // Cancellation must leave either the entire old or the entire new session.
+        let mut cookie = self.cookie.write().await;
         private_write(&self.directory.join("cookies.txt"), raw.as_bytes())?;
+        *cookie = header;
+        self.rejected.store(false, Ordering::SeqCst);
         let generation = self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.session_changes.notify_waiters();
-        *self.cookie.write().await = header;
-        self.rejected.store(false, Ordering::SeqCst);
+        drop(cookie);
         drop(guard);
         if let Ok(mut context) = self.context.try_lock() {
             *context = None;
@@ -463,19 +622,30 @@ impl Api {
 
     pub async fn logout(&self) -> Result<(), String> {
         let guard = self.cookie_updates.lock().await;
+        let mut cookie = self.cookie.write().await;
+        match std::fs::remove_file(self.directory.join("cookies.txt")) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.to_string()),
+        }
+        cookie.clear();
+        self.rejected.store(false, Ordering::SeqCst);
         self.session_epoch.fetch_add(1, Ordering::SeqCst);
         self.session_changes.notify_waiters();
-        let path = self.directory.join("cookies.txt");
-        if path.exists() {
-            std::fs::remove_file(path).map_err(|e| e.to_string())?;
-        }
-        *self.cookie.write().await = String::new();
-        self.rejected.store(false, Ordering::SeqCst);
+        drop(cookie);
         drop(guard);
         if let Ok(mut context) = self.context.try_lock() {
             *context = None;
         }
         Ok(())
+    }
+
+    async fn reject_session_if_current(&self, epoch: u64) {
+        // A delayed 401 cannot invalidate the account that replaced its sender.
+        let _guard = self.cookie_updates.lock().await;
+        if epoch == self.session_generation() {
+            self.rejected.store(true, Ordering::SeqCst);
+        }
     }
 
     async fn update_cookies(&self, response: &reqwest::Response, epoch: u64) -> Result<(), String> {
@@ -494,17 +664,25 @@ impl Api {
             return Ok(());
         }
         let path = self.directory.join("cookies.txt");
-        let Ok(raw) = std::fs::read_to_string(&path) else {
+        let Some(raw) = read_cookie_jar(&path) else {
             return Ok(());
         };
         let merged = merge_cookies(&raw, &headers);
-        if merged != raw {
+        if merged != raw && merged.len() <= COOKIE_JAR_LIMIT {
+            let header = cookie_header(&merged);
+            let mut cookie = self.cookie.write().await;
             private_write(&path, merged.as_bytes())?;
-            *self.cookie.write().await = cookie_header(&merged);
+            *cookie = header;
         }
         Ok(())
     }
 
+    pub fn set_english(&self, english: bool) {
+        self.english.store(english, Ordering::Release);
+    }
+    pub fn english(&self) -> bool {
+        self.english.load(Ordering::Acquire)
+    }
     async fn context(&self) -> Result<Value, String> {
         let epoch = self.session_generation();
         let mut cached = self.context.lock().await;
@@ -512,6 +690,9 @@ impl Api {
             return Ok(config.context.clone());
         }
         let cookie = self.cookie.read().await.clone();
+        if epoch != self.session_generation() {
+            return Err("Сессия изменилась. Повтори запрос.".into());
+        }
         let response = self
             .client
             .get(ORIGIN)
@@ -534,6 +715,8 @@ impl Api {
             epoch,
             context: ctx.clone(),
             signature_timestamp,
+            #[cfg(feature = "native-extractor")]
+            player_script_hint: player_script_hint(&html),
         });
         Ok(ctx)
     }
@@ -585,30 +768,66 @@ impl Api {
         Ok(script)
     }
 
-    pub async fn listening_player(&self, id: &str, epoch: u64) -> Result<(Value, String), String> {
+    pub async fn listening_player(
+        &self,
+        id: &str,
+        epoch: u64,
+    ) -> Result<(Value, String, &'static str), String> {
         if !self.authenticated().await || epoch != self.session_generation() {
             return Err("Аккаунт прослушивания изменился".into());
         }
-        let context = self.context().await?;
-        let version = context["client"]["clientVersion"]
-            .as_str()
-            .ok_or("Нет версии клиента YouTube")?
-            .to_owned();
-        let signature_timestamp = self.signature_timestamp().await?;
-        let response = self
-            .request_for_session(
-                "player",
-                player_request_payload(id, signature_timestamp),
-                epoch,
-            )
-            .await?;
-        if response["videoDetails"]["videoId"]
-            .as_str()
-            .is_some_and(|video| video != id)
-        {
-            return Err("YouTube вернул другой трек".into());
+        // A WEB_REMIX player can ask the client to reload even though mpv is
+        // playing. Refresh its page context once, then try the Music mobile
+        // context on the same authenticated origin. Never retry a report.
+        for mobile in [false, true] {
+            if mobile {
+                let mut config = self.context.lock().await;
+                if config.as_ref().is_some_and(|c| c.epoch == epoch) {
+                    *config = None;
+                }
+            }
+            let context = self.context().await?;
+            let version = if mobile {
+                MOBILE_VERSION
+            } else {
+                context["client"]["clientVersion"]
+                    .as_str()
+                    .ok_or("Нет версии клиента YouTube")?
+            };
+            let response = self
+                .request_client(
+                    "player",
+                    player_request_payload(id, self.signature_timestamp().await?),
+                    mobile,
+                    Some(epoch),
+                )
+                .await?;
+            if response["videoDetails"]["videoId"]
+                .as_str()
+                .is_some_and(|video| video != id)
+            {
+                return Err("YouTube вернул другой трек".into());
+            }
+            let tracking = &response["playbackTracking"];
+            if ["videostatsPlaybackUrl", "videostatsWatchtimeUrl"]
+                .iter()
+                .all(|k| {
+                    tracking[*k]["baseUrl"]
+                        .as_str()
+                        .is_some_and(|v| !v.is_empty())
+                })
+            {
+                return Ok((
+                    response,
+                    version.to_owned(),
+                    if mobile { "ANDROID_MUSIC" } else { "WEB_REMIX" },
+                ));
+            }
+            if response["playabilityStatus"]["status"] == "LOGIN_REQUIRED" {
+                return Err("Нужен повторный вход в YouTube".into());
+            }
         }
-        Ok((response, version))
+        Err("YouTube не вернул учёт прослушивания".into())
     }
 
     /// Fetch public playback formats through the current no-token YouTube client.
@@ -618,13 +837,98 @@ impl Api {
         &self,
         id: &str,
         signature_timestamp: Option<u64>,
+    ) -> Result<ExtractionPlayer, String> {
+        let primary = self
+            .public_player_request(id, signature_timestamp, PublicPlayerClient::Vision)
+            .await?;
+        if needs_public_alternative(&primary) {
+            // Exactly one anonymous alternative documented upstream. This does
+            // not forward account cookies, solve PO tokens or launch helpers.
+            let data = self
+                .public_player_request(id, signature_timestamp, PublicPlayerClient::Producer)
+                .await?;
+            return Ok(ExtractionPlayer {
+                data,
+                user_agent: PRODUCER_UA,
+            });
+        }
+        Ok(ExtractionPlayer {
+            data: primary,
+            user_agent: EXTRACTION_UA,
+        })
+    }
+
+    /// Keep the fast anonymous path for public tracks. Only a provider rejection
+    /// may retry through the connected Music session; credentials stay on its
+    /// existing, bounded music.youtube.com transport and never reach media URLs.
+    #[cfg(feature = "native-extractor")]
+    pub async fn playback_player(
+        &self,
+        id: &str,
+        timestamp: Option<u64>,
+        epoch: u64,
+    ) -> Result<ExtractionPlayer, String> {
+        if epoch != self.session_generation() {
+            return Err("Сессия изменилась. Повтори запрос.".into());
+        }
+        let mut response = self.extraction_player(id, timestamp).await?;
+        if epoch != self.session_generation() {
+            return Err("Сессия изменилась. Повтори запрос.".into());
+        }
+        if response["playabilityStatus"]["status"]
+            .as_str()
+            .is_some_and(|status| status != "OK")
+            && self.authenticated().await
+        {
+            let data = self
+                .request_for_session("player", player_request_payload(id, timestamp), epoch)
+                .await?;
+            if data["videoDetails"]["videoId"]
+                .as_str()
+                .is_some_and(|video| video != id)
+            {
+                return Err("YouTube вернул другой трек".into());
+            }
+            response = ExtractionPlayer {
+                data,
+                user_agent: UA,
+            };
+        }
+        if epoch != self.session_generation() {
+            return Err("Сессия изменилась. Повтори запрос.".into());
+        }
+        // WEB_REMIX may omit assets.js. Its own page configuration supplies the
+        // current allowlisted player asset; never guess a stale player version.
+        if response.data["assets"]["js"].as_str().is_none() {
+            let cached = self.context.lock().await;
+            if let Some(hint) = cached
+                .as_ref()
+                .filter(|config| config.epoch == epoch)
+                .and_then(|config| config.player_script_hint.as_ref())
+            {
+                response.data["assets"] = json!({"js":hint});
+            }
+        }
+        Ok(response)
+    }
+
+    #[cfg(feature = "native-extractor")]
+    async fn public_player_request(
+        &self,
+        id: &str,
+        timestamp: Option<u64>,
+        profile: PublicPlayerClient,
     ) -> Result<Value, String> {
-        let payload = extraction_player_payload(id, signature_timestamp)
-            .ok_or("Некорректный ID видео YouTube")?;
-        let response = build_extraction_player_request(&self.extraction_client, &payload)
-            .send()
-            .await
-            .map_err(|_| "Не удалось запросить публичный плеер YouTube")?;
+        let payload = match profile {
+            PublicPlayerClient::Vision => extraction_player_payload(id, timestamp),
+            PublicPlayerClient::Producer => producer_player_payload(id, timestamp),
+        }
+        .ok_or("Некорректный ID видео YouTube")?;
+        let response =
+            build_extraction_player_request_for(&self.extraction_client, &payload, profile)
+                .send()
+                .await
+                .map_err(|_| "Не удалось запросить публичный плеер YouTube")?;
         if response.url().scheme() != "https"
             || response.url().host_str() != Some("www.youtube.com")
             || response.url().port_or_known_default() != Some(443)
@@ -673,7 +977,12 @@ impl Api {
             .await
             .map_err(|_| "Не удалось отправить прослушивание в YouTube")?;
         if !response.status().is_success() {
-            return Err("YouTube отклонил учёт прослушивания".into());
+            return Err(match response.status().as_u16() {
+                401 => "Нужен повторный вход в YouTube",
+                429 => "Лимит запросов YouTube",
+                _ => "YouTube отклонил учёт прослушивания",
+            }
+            .into());
         }
         crate::network::bytes(response, 65536)
             .await
@@ -726,9 +1035,12 @@ impl Api {
             return Err("Сессия изменилась. Повтори запрос.".into());
         }
         let mut context = self.context().await?;
+        if self.english() {
+            context["client"]["hl"] = json!("en");
+        }
         if mobile {
             context["client"]["clientName"] = json!("ANDROID_MUSIC");
-            context["client"]["clientVersion"] = json!("7.21.50");
+            context["client"]["clientVersion"] = json!(MOBILE_VERSION);
         }
         let cookie = self.cookie.read().await.clone();
         if epoch != self.session_generation() {
@@ -771,8 +1083,8 @@ impl Api {
         }
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            if !mobile && epoch == self.session_epoch.load(Ordering::SeqCst) {
-                self.rejected.store(true, Ordering::SeqCst);
+            if !mobile {
+                self.reject_session_if_current(epoch).await;
             }
             return Err("Сессия YouTube устарела. Обнови вход в настройках аккаунта.".into());
         }
@@ -974,6 +1286,38 @@ mod tests {
         assert_eq!(body["videoId"], "abcdefghijk");
     }
 
+    #[cfg(feature = "native-extractor")]
+    #[test]
+    fn public_alternative_only_handles_verification_and_keeps_credentials_out() {
+        assert!(needs_public_alternative(
+            &json!({"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you are not a bot"}})
+        ));
+        for response in [
+            json!({"playabilityStatus":{"status":"OK"}}),
+            json!({"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Private video"}}),
+            json!({"playabilityStatus":{"status":"UNPLAYABLE","reason":"Video unavailable"}}),
+        ] {
+            assert!(!needs_public_alternative(&response));
+        }
+        let payload = producer_player_payload("abcdefghijk", Some(20668)).unwrap();
+        assert!(producer_player_payload("../invalid", None).is_none());
+        let client = reqwest::Client::builder().https_only(true).build().unwrap();
+        let request =
+            build_extraction_player_request_for(&client, &payload, PublicPlayerClient::Producer)
+                .build()
+                .unwrap();
+        assert_eq!(request.headers()["x-youtube-client-name"], "92");
+        assert_eq!(request.headers()["user-agent"], PRODUCER_UA);
+        assert!(request.headers().get("cookie").is_none());
+        assert!(request.headers().get("authorization").is_none());
+        assert_eq!(payload["videoId"], "abcdefghijk");
+        assert_eq!(payload["context"]["client"]["clientName"], "IOS_PRODUCER");
+        assert_eq!(
+            payload["playbackContext"]["contentPlaybackContext"]["signatureTimestamp"],
+            20668
+        );
+    }
+
     #[test]
     fn ytcfg_reads_sts_without_guessing_a_timestamp() {
         let html = r#"<script>ytcfg.set({"STS":20668001,"INNERTUBE_CONTEXT":{"client":{"clientName":"WEB_REMIX"}}});</script>"#;
@@ -988,6 +1332,25 @@ mod tests {
         assert_eq!(parse_ytcfg(string_sts).unwrap().1, Some(20_668_001));
         let invalid_sts = r#"ytcfg.set({"STS":999,"INNERTUBE_CONTEXT":{}});"#;
         assert_eq!(parse_ytcfg(invalid_sts).unwrap().1, None);
+    }
+
+    #[cfg(feature = "native-extractor")]
+    #[test]
+    fn player_asset_hint_accepts_only_current_youtube_script_paths() {
+        assert_eq!(player_script_hint(r#"ytcfg.set({"PLAYER_JS_URL":"/s/player/current/player_ias.vflset/en_US/base.js"});"#).as_deref(),Some("https://music.youtube.com/s/player/current/player_ias.vflset/en_US/base.js"));
+        assert!(player_script_hint(
+            r#"ytcfg.set({"PLAYER_JS_URL":"https://example.com/s/player/x/base.js"});"#
+        )
+        .is_none());
+        assert!(player_script_hint(
+            r#"ytcfg.set({"PLAYER_JS_URL":"https://user@www.youtube.com/s/player/x/base.js"});"#
+        )
+        .is_none());
+        assert!(player_script_hint(
+            r#"ytcfg.set({"PLAYER_JS_URL":"https://www.youtube.com/untrusted.js"});"#
+        )
+        .is_none());
+        assert_eq!(player_script_hint(r#"ytcfg.set({"WEB_PLAYER_CONTEXT_CONFIGS":{"MUSIC":{"jsUrl":"https://www.youtube.com/s/player/v/base.js"}}});"#).as_deref(),Some("https://www.youtube.com/s/player/v/base.js"));
     }
 
     #[cfg(feature = "native-extractor")]
@@ -1045,6 +1408,136 @@ mod tests {
         assert!(dir.join("notes.txt").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
+    const TEST_JAR: &str = ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tsynthetic\n";
+
+    #[tokio::test]
+    async fn cancelled_session_changes_leave_no_partial_commit() {
+        let dir = std::env::temp_dir().join(format!("neisora-cancel-auth-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let api = Api::new(dir.clone()).unwrap();
+        let before = api.session_generation();
+        // Force one poll up to the write lock and then drop the pending future.
+        let reader = api.cookie.read().await;
+        tokio::select! {
+            biased;
+            _ = api.save_cookies_if_current(TEST_JAR,before) => panic!("write was not blocked"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(reader);
+        assert_eq!(api.session_generation(), before);
+        assert!(!dir.join("cookies.txt").exists());
+        let signed_in = api.save_cookies_if_current(TEST_JAR, before).await.unwrap();
+        let reader = api.cookie.read().await;
+        tokio::select! {
+            biased;
+            _ = api.logout() => panic!("logout was not blocked"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(reader);
+        assert_eq!(api.session_generation(), signed_in);
+        assert!(api.authenticated().await);
+        assert!(Api::new(dir.clone()).unwrap().authenticated().await);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_logout_does_not_publish_a_new_session() {
+        let dir = std::env::temp_dir().join(format!("neisora-fail-logout-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let api = Api::new(dir.clone()).unwrap();
+        let epoch = api
+            .save_cookies_if_current(TEST_JAR, api.session_generation())
+            .await
+            .unwrap();
+        let path = dir.join("cookies.txt");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(api.logout().await.is_err());
+        assert_eq!(api.session_generation(), epoch);
+        std::fs::remove_dir(path).unwrap();
+        api.logout().await.unwrap();
+        assert!(!api.authenticated().await);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_cookie_fields_cannot_authenticate() {
+        for expiry in ["-10", "invalid", "1"] {
+            let raw = TEST_JAR.replace("\t0\t", &format!("\t{expiry}\t"));
+            assert!(!has_auth(&cookie_header(&raw)));
+        }
+        for value in ["", "x; SAPISID=y", "a\tb", "\u{7f}"] {
+            let header = cookie_header(&TEST_JAR.replace("synthetic", value));
+            assert!(!has_auth(&header));
+            assert!(auth_header(&header).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_cookie_file_is_ignored_and_cannot_replace_session() {
+        let dir = std::env::temp_dir().join(format!("neisora-large-auth-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("cookies.txt");
+        let raw = format!("{TEST_JAR}#{}", "x".repeat(1024 * 1024));
+        std::fs::write(&path, &raw).unwrap();
+        let api = Api::new(dir.clone()).unwrap();
+        assert!(!api.authenticated().await);
+        let epoch = api
+            .save_cookies_if_current(TEST_JAR, api.session_generation())
+            .await
+            .unwrap();
+        assert!(api.save_cookies_if_current(&raw, epoch).await.is_err());
+        assert_eq!(api.session_generation(), epoch);
+        assert_eq!(
+            std::fs::metadata(path).unwrap().len(),
+            TEST_JAR.len() as u64
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn delayed_rejection_is_scoped_to_its_login() {
+        let dir =
+            std::env::temp_dir().join(format!("neisora-delayed-reject-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let api = Api::new(dir.clone()).unwrap();
+        let first = api
+            .save_cookies_if_current(TEST_JAR, api.session_generation())
+            .await
+            .unwrap();
+        let next = api.save_cookies_if_current(TEST_JAR, first).await.unwrap();
+        api.reject_session_if_current(first).await;
+        assert!(api.authenticated().await);
+        api.reject_session_if_current(next).await;
+        assert!(!api.authenticated().await);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_reader_ignores_symlinks_and_special_files() {
+        let dir = std::env::temp_dir().join(format!("neisora-jar-link-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("fixture");
+        let link = dir.join("cookies.txt");
+        std::fs::write(&target, TEST_JAR).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(read_cookie_jar(&link).is_none());
+        assert!(read_cookie_jar(&dir).is_none());
+        assert!(read_cookie_jar(&target).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cookie_rotation_respects_expiry_and_max_age_precedence() {
+        let expired =
+            "SAPISID=x; Domain=youtube.com; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT";
+        let removed = merge_cookies(TEST_JAR, &[expired.into()]);
+        assert!(!has_auth(&cookie_header(&removed)));
+        let replaced = merge_cookies(TEST_JAR, &[format!("{expired}; Max-Age=3600")]);
+        assert!(has_auth(&cookie_header(&replaced)));
+    }
+
     #[tokio::test]
     async fn late_login_cannot_restore_logged_out_session() {
         let dir = std::env::temp_dir().join(format!("neisora-auth-race-{}", std::process::id()));

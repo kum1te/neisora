@@ -7,7 +7,6 @@
 use reqwest::{header, Client, Url};
 use std::{
     collections::HashMap,
-    io::Read,
     net::SocketAddr,
     time::{Duration, Instant},
 };
@@ -21,6 +20,7 @@ use tokio::{
 const TOKEN_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const MAX_SOURCES: usize = 32;
 const MAX_ACTIVE_CONNECTIONS: usize = 8;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_REQUEST_HEADERS: usize = 16 * 1024;
 const MAX_RANGE_SPAN: u64 = 32 * 1024 * 1024;
 
@@ -29,7 +29,142 @@ struct Source {
     url: Url,
     user_agent: String,
     headers: Vec<String>,
+    prefix: Option<Prefix>,
     expires: Instant,
+}
+
+const PREFIX_SIZE: usize = 256 * 1024;
+#[derive(Clone)]
+struct Prefix {
+    bytes: std::sync::Arc<[u8]>,
+    total: u64,
+    mime: String,
+}
+
+impl Source {
+    fn request(&self, client: &Client, head: bool) -> reqwest::RequestBuilder {
+        let mut req = if head {
+            client.head(self.url.clone())
+        } else {
+            client.get(self.url.clone())
+        }
+        .header(header::USER_AGENT, &self.user_agent);
+        for h in &self.headers {
+            if let Some((name, value)) = h.split_once(':') {
+                req = req.header(name.trim(), value.trim());
+            }
+        }
+        req
+    }
+
+    async fn prefix(&self, client: &Client, size: usize) -> Option<Prefix> {
+        let mut res = self
+            .request(client, false)
+            .header(header::RANGE, format!("bytes=0-{}", size - 1))
+            .send()
+            .await
+            .ok()?;
+        if !valid_upstream_url(res.url())
+            || res.status() != 206
+            || res.content_length() != Some(size as u64)
+        {
+            return None;
+        }
+        let total = res
+            .headers()
+            .get(header::CONTENT_RANGE)?
+            .to_str()
+            .ok()?
+            .strip_prefix(&format!("bytes 0-{}/", size - 1))?
+            .parse::<u64>()
+            .ok()?;
+        if total <= size as u64 {
+            return None;
+        }
+        let mime = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| s.len() <= 128)
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        let mut data = Vec::with_capacity(size);
+        while let Some(chunk) = res.chunk().await.ok()? {
+            if data.len() + chunk.len() > size {
+                return None;
+            }
+            data.extend_from_slice(&chunk);
+        }
+        (data.len() == size).then(|| Prefix {
+            bytes: data.into(),
+            total,
+            mime,
+        })
+    }
+
+    // Only the initial full/open-ended read can use the prefix. All seeks
+    // retain normal range semantics, even while the initial read is active.
+    async fn send_prefixed(
+        &self,
+        client: &Client,
+        socket: &mut TcpStream,
+        p: &Prefix,
+        partial: bool,
+    ) -> Result<(), String> {
+        let total = p.total;
+        let status = if partial {
+            format!(
+                "206 Partial Content\r\nContent-Range: bytes 0-{}/{total}",
+                total - 1
+            )
+        } else {
+            "200 OK".into()
+        };
+        let headers=format!("HTTP/1.1 {status}\r\nContent-Type: {}\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",p.mime);
+        socket
+            .write_all(headers.as_bytes())
+            .await
+            .map_err(|_| "local write")?;
+        socket
+            .write_all(&p.bytes)
+            .await
+            .map_err(|_| "local write")?;
+        let offset = p.bytes.len() as u64;
+        let mut response = self
+            .request(client, false)
+            .header(header::RANGE, format!("bytes={offset}-"))
+            .send()
+            .await
+            .map_err(|_| "upstream unavailable")?;
+        let expected = format!("bytes {offset}-{}/{total}", total - 1);
+        let mut skip = match response.status().as_u16() {
+            206 if response
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                == Some(&expected) =>
+            {
+                0
+            }
+            200 if response.content_length() == Some(total) => offset as usize,
+            _ => return Err("unexpected continuation".into()),
+        };
+        let mut left = total - offset;
+        while left > 0 {
+            let Some(chunk) = response.chunk().await.map_err(|_| "audio read")? else {
+                break;
+            };
+            let n = skip.min(chunk.len());
+            skip -= n;
+            let data = &chunk[n..];
+            if data.len() as u64 > left {
+                return Err("invalid length".into());
+            }
+            socket.write_all(data).await.map_err(|_| "local write")?;
+            left -= data.len() as u64;
+        }
+        Ok(())
+    }
 }
 
 struct RunningServer {
@@ -42,6 +177,7 @@ pub struct MediaRelay {
     client: Client,
     sources: std::sync::Arc<Mutex<HashMap<String, Source>>>,
     server: Mutex<Option<RunningServer>>,
+    warm: Mutex<Option<Source>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -65,6 +201,7 @@ impl MediaRelay {
             client,
             sources: Default::default(),
             server: Mutex::new(None),
+            warm: Default::default(),
         })
     }
 
@@ -75,6 +212,41 @@ impl MediaRelay {
         user_agent: &str,
         headers: &[String],
     ) -> Result<String, String> {
+        let mut source = Self::checked(url, user_agent, headers)?;
+        // Serialize registration and account reset, including the token insert.
+        let mut current = self.server.lock().await;
+        {
+            let mut warm = self.warm.lock().await;
+            if warm.as_ref().is_some_and(|w| {
+                w.expires > Instant::now()
+                    && w.url == source.url
+                    && w.headers == source.headers
+                    && w.user_agent == source.user_agent
+            }) {
+                source.prefix = warm.take().and_then(|w| w.prefix);
+            }
+        }
+        let address = self.ensure_server_locked(&mut current).await?;
+        let token = random_token()?;
+        let mut sources = self.sources.lock().await;
+        sources.retain(|_, source| source.expires > Instant::now());
+        if sources.len() >= MAX_SOURCES {
+            if let Some(oldest) = sources
+                .iter()
+                .min_by_key(|(_, source)| source.expires)
+                .map(|(token, _)| token.clone())
+            {
+                sources.remove(&oldest);
+            }
+        }
+        for old in sources.values_mut() {
+            old.prefix = None;
+        }
+        sources.insert(token.clone(), source);
+        Ok(format!("http://{address}/{token}"))
+    }
+
+    fn checked(url: &str, user_agent: &str, headers: &[String]) -> Result<Source, String> {
         let url = Url::parse(url).map_err(|_| "Некорректный URL аудиопотока")?;
         if !crate::player::valid_media_url(url.as_str()) || url.as_str().len() > 16 * 1024 {
             return Err("Неожиданный источник аудиопотока".into());
@@ -114,45 +286,76 @@ impl MediaRelay {
             safe_headers.push(header.clone());
         }
 
-        let address = self.ensure_server().await?;
-        let token = random_token()?;
-        let mut sources = self.sources.lock().await;
-        sources.retain(|_, source| source.expires > Instant::now());
-        if sources.len() >= MAX_SOURCES {
-            if let Some(oldest) = sources
-                .iter()
-                .min_by_key(|(_, source)| source.expires)
-                .map(|(token, _)| token.clone())
-            {
-                sources.remove(&oldest);
-            }
+        Ok(Source {
+            url,
+            user_agent: user_agent.into(),
+            headers: safe_headers,
+            expires: Instant::now() + TOKEN_TTL,
+            prefix: None,
+        })
+    }
+
+    pub(crate) async fn warm(
+        &self,
+        url: &str,
+        ua: &str,
+        headers: &[String],
+        current: impl Fn() -> bool,
+    ) {
+        let Ok(mut source) = Self::checked(url, ua, headers) else {
+            return;
+        };
+        if !current() {
+            return;
         }
-        sources.insert(
-            token.clone(),
-            Source {
-                url,
-                user_agent: user_agent.to_owned(),
-                headers: safe_headers,
-                expires: Instant::now() + TOKEN_TTL,
-            },
-        );
-        Ok(format!("http://{address}/{token}"))
+        let Ok(Some(prefix)) = tokio::time::timeout(
+            Duration::from_secs(8),
+            source.prefix(&self.client, PREFIX_SIZE),
+        )
+        .await
+        else {
+            return;
+        };
+        let mut slot = self.warm.lock().await;
+        if current() {
+            source.prefix = Some(prefix);
+            source.expires = Instant::now() + Duration::from_secs(1200);
+            *slot = Some(source);
+        }
     }
 
     pub async fn clear(&self) {
+        let mut current = self.server.lock().await;
+        // A connected client owns a clone of its source. Removing the lookup
+        // entry alone does not stop that request or release its connection.
+        if let Some(mut server) = current.take() {
+            let _ = server.stop.send(true);
+            if tokio::time::timeout(Duration::from_secs(2), &mut server.task)
+                .await
+                .is_err()
+            {
+                server.task.abort();
+                let _ = server.task.await;
+            }
+        }
+        *self.warm.lock().await = None;
         self.sources.lock().await.clear();
     }
 
     pub async fn shutdown(&self) {
-        if let Some(server) = self.server.lock().await.take() {
-            let _ = server.stop.send(true);
-            let _ = tokio::time::timeout(Duration::from_secs(2), server.task).await;
-        }
         self.clear().await;
     }
 
+    #[cfg(test)]
     async fn ensure_server(&self) -> Result<SocketAddr, String> {
         let mut current = self.server.lock().await;
+        self.ensure_server_locked(&mut current).await
+    }
+
+    async fn ensure_server_locked(
+        &self,
+        current: &mut Option<RunningServer>,
+    ) -> Result<SocketAddr, String> {
         if let Some(server) = current.as_ref().filter(|server| !server.task.is_finished()) {
             return Ok(server.address);
         }
@@ -204,9 +407,7 @@ impl MediaRelay {
 
 fn random_token() -> Result<String, String> {
     let mut random = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut random))
-        .map_err(|_| "Не удалось подготовить локальный аудиопоток")?;
+    getrandom::fill(&mut random).map_err(|_| "Не удалось подготовить локальный аудиопоток")?;
     let mut token = String::with_capacity(random.len() * 2);
     for byte in random {
         use std::fmt::Write as _;
@@ -299,8 +500,13 @@ async fn serve(
 ) -> Result<(), String> {
     let mut request = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
+    // One deadline for the complete header, independent of media playback.
+    let deadline = tokio::time::Instant::now() + HEADER_TIMEOUT;
     loop {
-        let count = socket.read(&mut chunk).await.map_err(|_| "local read")?;
+        let count = match tokio::time::timeout_at(deadline, socket.read(&mut chunk)).await {
+            Ok(result) => result.map_err(|_| "local read")?,
+            Err(_) => return write_error(&mut socket, 408).await,
+        };
         if count == 0 {
             return Ok(());
         }
@@ -325,24 +531,14 @@ async fn serve(
         return write_error(&mut socket, 404).await;
     };
 
-    let mut upstream = if request.method == "HEAD" {
-        client.head(source.url.clone())
-    } else {
-        client.get(source.url.clone())
+    if request.method == "GET" && matches!(request.range.as_deref(), None | Some("bytes=0-")) {
+        if let Some(prefix) = &source.prefix {
+            return source
+                .send_prefixed(&client, &mut socket, prefix, request.range.is_some())
+                .await;
+        }
     }
-    .header(header::USER_AGENT, &source.user_agent);
-    for raw in &source.headers {
-        let Some((name, value)) = raw.split_once(':') else {
-            continue;
-        };
-        let Ok(name) = header::HeaderName::from_bytes(name.trim().as_bytes()) else {
-            continue;
-        };
-        let Ok(value) = header::HeaderValue::from_str(value.trim()) else {
-            continue;
-        };
-        upstream = upstream.header(name, value);
-    }
+    let mut upstream = source.request(&client, request.method == "HEAD");
     if let Some(range) = request.range.as_deref() {
         upstream = upstream.header(header::RANGE, range);
     }
@@ -433,6 +629,7 @@ async fn write_error(socket: &mut TcpStream, status: u16) -> Result<(), String> 
         400 => ("Bad Request", "bad request"),
         404 => ("Not Found", "not found"),
         405 => ("Method Not Allowed", "method not allowed"),
+        408 => ("Request Timeout", "request timeout"),
         416 => ("Range Not Satisfiable", "invalid range"),
         431 => ("Request Header Fields Too Large", "headers too large"),
         503 => ("Service Unavailable", "relay busy"),
@@ -507,6 +704,7 @@ mod tests {
             client: client_for_test(),
             sources: Default::default(),
             server: Mutex::new(None),
+            warm: Default::default(),
         };
         let address = relay.ensure_server().await.unwrap();
         let mut sockets = Vec::new();
@@ -522,6 +720,96 @@ mod tests {
             .unwrap();
         assert!(String::from_utf8_lossy(&response[..count]).starts_with("HTTP/1.1 503"));
         drop(sockets);
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn incomplete_local_headers_expire_without_holding_a_slot() {
+        let relay = MediaRelay::new().unwrap();
+        let address = relay.ensure_server().await.unwrap();
+        let mut stalled = TcpStream::connect(address).await.unwrap();
+        stalled.write_all(b"GET /").await.unwrap();
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(4), stalled.read_to_end(&mut reply))
+            .await
+            .expect("unfinished header retained its slot")
+            .unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 408"));
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn clear_interrupts_pending_upstream_and_next_session_can_play() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/media", upstream.local_addr().unwrap())).unwrap();
+        let relay = MediaRelay {
+            client: client_for_test(),
+            sources: Default::default(),
+            server: Mutex::new(None),
+            warm: Default::default(),
+        };
+        let token = "0123456789abcdef0123456789abcdef";
+        for attempt in 0..3 {
+            let addr = relay.ensure_server().await.unwrap();
+            relay.sources.lock().await.insert(
+                token.into(),
+                Source {
+                    url: url.clone(),
+                    user_agent: "test".into(),
+                    headers: vec![],
+                    prefix: None,
+                    expires: Instant::now() + Duration::from_secs(30),
+                },
+            );
+            let mut socket = TcpStream::connect(addr).await.unwrap();
+            socket
+                .write_all(format!("GET /{token} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let (mut origin, _) = tokio::time::timeout(Duration::from_secs(2), upstream.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut buf = [0; 1024];
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), origin.read(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    > 0
+            );
+            if attempt == 0 {
+                // Reset the account while the origin has not sent any headers.
+                relay.clear().await;
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(1), socket.read(&mut buf))
+                        .await
+                        .expect("stale connection remained open")
+                        .unwrap(),
+                    0
+                );
+            } else {
+                if attempt == 2 {
+                    origin
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await
+                        .unwrap();
+                }
+                drop(origin);
+                let mut reply = Vec::new();
+                tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut reply))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if attempt == 1 {
+                    assert!(reply.starts_with(b"HTTP/1.1 502"));
+                } else {
+                    assert!(reply.ends_with(b"\r\n\r\nok"));
+                }
+            }
+        }
         relay.shutdown().await;
     }
 
@@ -550,6 +838,7 @@ mod tests {
             client,
             sources: Default::default(),
             server: Mutex::new(None),
+            warm: Default::default(),
         };
         let address = relay.ensure_server().await.unwrap();
         let token = "0123456789abcdef0123456789abcdef".to_owned();
@@ -559,6 +848,7 @@ mod tests {
                 url: Url::parse(&format!("http://{upstream_address}/media")).unwrap(),
                 user_agent: "synthetic-test".into(),
                 headers: Vec::new(),
+                prefix: None,
                 expires: Instant::now() + Duration::from_secs(30),
             },
         );
@@ -660,18 +950,34 @@ mod tests {
             client: client_for_test(),
             sources: Default::default(),
             server: Mutex::new(None),
+            warm: Default::default(),
         };
         let address = relay.ensure_server().await.unwrap();
         let token = "0123456789abcdef0123456789abcdef".to_owned();
-        relay.sources.lock().await.insert(
-            token.clone(),
-            Source {
-                url: Url::parse(&format!("http://{upstream_address}/audio.wav")).unwrap(),
-                user_agent: "synthetic-test".into(),
-                headers: Vec::new(),
-                expires: Instant::now() + Duration::from_secs(30),
-            },
+        let mut source = Source {
+            url: Url::parse(&format!("http://{upstream_address}/audio.wav")).unwrap(),
+            user_agent: "synthetic-test".into(),
+            headers: Vec::new(),
+            prefix: None,
+            expires: Instant::now() + Duration::from_secs(30),
+        };
+        source.prefix = Some(
+            source
+                .prefix(&relay.client, 4096)
+                .await
+                .expect("warm synthetic audio"),
         );
+        relay.sources.lock().await.insert(token.clone(), source);
+        let bytes = client_for_test()
+            .get(format!("http://{address}/{token}"))
+            .header(header::RANGE, "bytes=0-")
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], &wav[..]);
         let relay_url = format!("http://{address}/{token}");
         tokio::task::spawn_blocking(move || {
             let engine = neisora_mpv_engine::Engine::new(&[("ao", "null"), ("vo", "null")])
@@ -718,6 +1024,7 @@ mod tests {
 
     fn client_for_test() -> Client {
         Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap()

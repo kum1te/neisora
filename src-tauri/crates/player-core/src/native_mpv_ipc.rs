@@ -3,26 +3,25 @@
 //! Keeping the existing command/event contract lets the native backend reuse
 //! playback generation, EOF ownership, exact seek and device reconciliation.
 
-use crate::mpv_ipc;
+use crate::transport::{self as mpv_ipc, Endpoint, Stream};
 use neisora_mpv_engine::{Engine, Event, Value};
 use serde_json::{json, Map, Number, Value as Json};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
     sync::broadcast,
 };
 
 pub struct Server {
     engine: Arc<Engine>,
-    socket: PathBuf,
+    socket: Endpoint,
     listener_task: tokio::task::JoinHandle<()>,
     event_task: tokio::task::JoinHandle<()>,
 }
 
 impl Server {
-    pub async fn start(socket: PathBuf, options: Vec<(String, String)>) -> Result<Self, String> {
-        mpv_ipc::cleanup(&socket);
+    pub async fn start(socket: Endpoint, options: Vec<(String, String)>) -> Result<Self, String> {
+        let mut listener = mpv_ipc::bind(&socket).map_err(|e| e.to_string())?;
         let engine = tokio::task::spawn_blocking(move || {
             let options: Vec<_> = options
                 .iter()
@@ -33,7 +32,6 @@ impl Server {
         .await
         .map_err(|error| error.to_string())??;
         let engine = Arc::new(engine);
-        let listener = UnixListener::bind(&socket).map_err(|error| error.to_string())?;
         let (events_tx, _) = broadcast::channel::<Json>(512);
 
         let event_engine = engine.clone();
@@ -51,12 +49,17 @@ impl Server {
         let server_events = events_tx;
         let server_engine = engine.clone();
         let listener_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let engine = server_engine.clone();
-                let events = server_events.subscribe();
-                tokio::spawn(async move {
-                    let _ = serve_client(stream, engine, events).await;
-                });
+            let mut clients = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    stream = listener.recv(), if clients.len() < 32 => {
+                        let Some(stream) = stream else { break };
+                        let engine = server_engine.clone();
+                        let events = server_events.subscribe();
+                        clients.spawn(async move { let _ = serve_client(stream, engine, events).await; });
+                    }
+                    _ = clients.join_next(), if !clients.is_empty() => {}
+                }
             }
         });
         Ok(Self {
@@ -89,22 +92,51 @@ impl Drop for Server {
     }
 }
 
+const REQUEST_LIMIT: usize = 64 * 1024;
+
+// read_until is cancellation-safe when the buffer survives select! iterations.
+// Cap the read itself so a missing newline cannot grow the buffer indefinitely.
+async fn read_request(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+) -> Result<bool, String> {
+    use tokio::io::AsyncReadExt;
+    let remaining = REQUEST_LIMIT + 2 - line.len();
+    reader
+        .take(remaining as u64)
+        .read_until(b'\n', line)
+        .await
+        .map_err(|e| e.to_string())?;
+    if line.is_empty() {
+        return Ok(false);
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+    }
+    if line.len() > REQUEST_LIMIT {
+        return Err("mpv IPC request exceeds the size limit".into());
+    }
+    Ok(true)
+}
+
 async fn serve_client(
-    stream: UnixStream,
+    stream: Stream,
     engine: Arc<Engine>,
     mut events: broadcast::Receiver<Json>,
 ) -> Result<(), String> {
     let (reader, mut writer) = tokio::io::split(stream);
-    let mut lines = BufReader::new(reader).lines();
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
     loop {
         tokio::select! {
-            line = lines.next_line() => {
-                let line = line.map_err(|error| error.to_string())?;
-                let Some(line) = line else { return Ok(()); };
-                if line.len() > 64 * 1024 {
-                    return Err("mpv IPC request exceeds the size limit".into());
-                }
-                let request: Json = match serde_json::from_str(&line) {
+            result = read_request(&mut reader,&mut line) => {
+                if !result? {return Ok(());}
+                let parsed=serde_json::from_slice::<Json>(&line);
+                line.clear();
+                let request = match parsed {
                     Ok(request) => request,
                     Err(_) => {
                         write_response(&mut writer, None, Err("invalid command".into())).await?;
@@ -190,6 +222,7 @@ fn valid_load_target(value: &str) -> bool {
     }
     url::Url::parse(value).is_ok_and(|url| {
         (url.scheme() == "file"
+            && url.host_str().is_none()
             && url.username().is_empty()
             && url.password().is_none()
             && url.to_file_path().is_ok_and(|path| path.is_absolute()))
@@ -245,6 +278,12 @@ async fn execute(engine: Arc<Engine>, args: Vec<String>) -> Result<Json, String>
                     .is_ok_and(|v| v.is_finite() && (0.0..=604800.0).contains(&v)) =>
         {
             run_command(engine, args).await
+        }
+        "neisora-eq" if args.len() == 3 && args[1].len() <= 4096 => {
+            let eq: crate::equalizer::Equalizer =
+                serde_json::from_str(&args[1]).map_err(|_| "invalid equalizer")?;
+            let meter = args[2].parse::<bool>().map_err(|_| "invalid meter flag")?;
+            run_command(engine, vec!["af".into(), "set".into(), eq.filters(meter)?]).await
         }
         "af" if args.len() == 3
             && ((args[1] == "add" && args[2] == crate::visualizer::FILTER)
@@ -315,6 +354,9 @@ fn validate_property_write(name: &str, value: &Json) -> Result<(), String> {
         |value: &str| value.len() <= 8192 && !value.contains(['\r', '\n', '\0']);
     let valid = match (name, value) {
         ("pause", Json::Bool(_)) => true,
+        ("volume-gain", Json::Number(n)) => {
+            n.as_f64().is_some_and(|db| (-60.0..=0.0).contains(&db))
+        }
         ("volume", Json::Number(number)) => number
             .as_f64()
             .is_some_and(|value| value.is_finite() && (0.0..=100.0).contains(&value)),
@@ -473,6 +515,8 @@ mod tests {
     #[test]
     fn ipc_validation_allows_only_player_commands_and_media_hosts() {
         assert!(valid_observation(0, "time-pos"));
+        assert!(validate_property_write("volume-gain", &json!(-36.)).is_ok());
+        assert!(validate_property_write("volume-gain", &json!(0.1)).is_err());
         assert!(!valid_observation(0, "pause"));
         assert!(valid_property("audio-device-list"));
         assert!(!valid_property("options"));
@@ -496,9 +540,13 @@ mod tests {
         assert!(!valid_load_target(
             "http://localhost:45678/0123456789abcdef0123456789abcdef"
         ));
+        #[cfg(unix)]
         assert!(valid_load_target("file:///tmp/audio%20file.wav"));
+        #[cfg(windows)]
+        assert!(valid_load_target("file:///C:/Music/audio%20file.wav"));
         assert!(!valid_load_target("https://attacker.example/audio"));
         assert!(!valid_load_target("file://relative/audio.wav"));
+        assert!(!valid_load_target("file://server/share/audio.wav"));
     }
 
     fn silent_wav(path: &Path) {
@@ -521,7 +569,7 @@ mod tests {
     }
 
     async fn response_for(
-        lines: &mut tokio::io::Lines<BufReader<UnixStream>>,
+        lines: &mut tokio::io::Lines<BufReader<Stream>>,
         request_id: u64,
     ) -> Json {
         loop {
@@ -538,6 +586,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bounded_request_survives_interrupted_reads_and_keeps_following_lines() {
+        let (mut writer, reader) = tokio::io::duplex(128);
+        let mut reader = BufReader::new(reader);
+        let mut line = Vec::new();
+        writer.write_all(b"first").await.unwrap();
+        tokio::select! {
+            biased;
+            _ = read_request(&mut reader,&mut line) => panic!("incomplete request"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(line, b"first");
+        writer.write_all(b" rest\r\nnext\n").await.unwrap();
+        assert!(read_request(&mut reader, &mut line).await.unwrap());
+        assert_eq!(line, b"first rest");
+        line.clear();
+        assert!(read_request(&mut reader, &mut line).await.unwrap());
+        assert_eq!(line, b"next");
+    }
+
+    #[tokio::test]
+    async fn unterminated_request_is_bounded_before_parsing() {
+        let input = vec![b'x'; REQUEST_LIMIT * 4];
+        let mut reader = input.as_slice();
+        let mut line = Vec::new();
+        assert!(read_request(&mut reader, &mut line).await.is_err());
+        assert_eq!(line.len(), REQUEST_LIMIT + 2);
+        assert_eq!(reader.len(), input.len() - line.len());
+    }
+
+    #[tokio::test]
     async fn local_ipc_adapter_preserves_confirmed_load_and_observed_state() {
         let directory = std::env::temp_dir().join(format!(
             "neisora-native-ipc-{}-{}",
@@ -548,7 +626,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir(&directory).unwrap();
-        let socket = directory.join("mpv.sock");
+        let socket = mpv_ipc::endpoint(&directory);
         let file = directory.join("silent fixture.wav");
         silent_wav(&file);
         let file_url = url::Url::from_file_path(&file).unwrap().to_string();
@@ -606,6 +684,19 @@ mod tests {
             "load confirmation must match start-file ID"
         );
         assert!(loaded, "adapter must wait for FILE_LOADED");
+        for (request_id, gain) in [(81, -60.), (82, -6.02), (83, 0.)] {
+            let cmd =
+                json!({"command":["set_property","volume-gain",gain],"request_id":request_id});
+            lines
+                .get_mut()
+                .write_all(format!("{cmd}\n").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(
+                response_for(&mut lines, request_id).await["error"],
+                "success"
+            );
+        }
         assert!(
             duration_observed,
             "observed properties must flow through IPC"

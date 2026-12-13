@@ -6,11 +6,19 @@
 pub use neisora_core::{api, diagnostics, local_music, network, platform};
 
 pub mod audio_output;
+#[cfg(feature = "native-mpv")]
+mod embedded_transport;
+#[cfg(feature = "native-mpv")]
+pub mod equalizer;
 pub mod listening;
-#[cfg(all(feature = "native-mpv", target_os = "linux"))]
+#[cfg(feature = "native-mpv")]
 pub mod media_relay;
 pub mod mpv_ipc;
-#[cfg(all(feature = "native-mpv", target_os = "linux"))]
+#[cfg(feature = "native-mpv")]
+use embedded_transport as transport;
+#[cfg(not(feature = "native-mpv"))]
+use mpv_ipc as transport;
+#[cfg(feature = "native-mpv")]
 pub mod native_mpv_ipc;
 pub mod player;
 pub mod player_events;
@@ -22,3 +30,6 @@ pub mod visualizer;
 pub mod youtube_extractor;
 
 pub use player::Player;
+
+#[cfg(all(target_os = "linux", feature = "linux-mpris"))]
+pub mod media;

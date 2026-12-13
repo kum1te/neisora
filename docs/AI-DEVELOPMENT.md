@@ -135,6 +135,19 @@ not executable arguments or arbitrary IPC property names. Enumerate actual devic
 validate selection, serialize changes and preserve the desired device across a
 temporary fallback. Do not change the system-wide default sink in app tests.
 
+For the Qt client, test the output-bound EQ profile across a default sink
+change and restart. Use a private PulseAudio server with two null sinks.
+Qt Multimedia only observes the system default. mpv owns audio and the
+profile bank owns the selected A/B pair. Keep the saved volume independent
+of transition attenuation. Check the actual null-sink monitor with a
+synthetic tone, including the first 200 ms after resume. A correct pause
+property alone missed an audible fade-out queued for the next resume.
+
+The Qt successor prefetch can cache a bounded media prefix. Validate exact
+range and length, retain per-session invalidation, and compare the complete
+relayed stream byte-for-byte in the synthetic HTTP test. Never log the source
+URL or use a prefetched entry as evidence that playback started.
+
 ## YouTube listening feedback
 
 Read [LISTENING-SYNC.md](LISTENING-SYNC.md) before editing the reporter. Listening

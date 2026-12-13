@@ -38,10 +38,13 @@ secret-service = { version = "=4.0.0", default-features = false, features = ["rt
 sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
+tempfile = "=3.27.0"
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Threading",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
 ] }

@@ -40,17 +40,21 @@ pub fn youtube_cookies_to_netscape(cookies: &[WebCookie<'_>]) -> String {
     for cookie in cookies.iter().take(256) {
         let host = cookie.domain.trim_start_matches('.');
         if !matches!(host, "youtube.com" | "music.youtube.com")
-            || cookie.name.is_empty()
-            || cookie.name.contains(['\t', '\r', '\n', ';'])
+            || !crate::api::valid_cookie_fields(cookie.name, cookie.value)
             || cookie.path.is_empty()
             || !cookie.path.starts_with('/')
             || cookie.path.contains(['\t', '\r', '\n'])
-            || cookie.value.contains(['\t', '\r', '\n'])
         {
             continue;
         }
         let expires = cookie.expires_unix.unwrap_or(0);
-        jar.push_str(&format!(
+        if [cookie.domain, cookie.name, cookie.path, cookie.value]
+            .iter()
+            .any(|field| field.len() > crate::api::COOKIE_JAR_LIMIT)
+        {
+            continue;
+        }
+        let row = format!(
             "{}{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             if cookie.http_only { "#HttpOnly_" } else { "" },
             cookie.domain,
@@ -64,26 +68,49 @@ pub fn youtube_cookies_to_netscape(cookies: &[WebCookie<'_>]) -> String {
             expires,
             cookie.name,
             cookie.value,
-        ));
-        if jar.len() > 1024 * 1024 {
-            break;
+        );
+        if row.len() <= crate::api::COOKIE_JAR_LIMIT - jar.len() {
+            jar.push_str(&row);
         }
     }
     jar
 }
 
-/// Read YouTube cookies from Firefox's default Linux profile after an explicit
-/// user action. The database is opened read-only and its canonical path must
-/// remain inside one of Firefox's standard profile roots.
+/// Import an explicitly requested Firefox session without mixing profiles.
+/// Firefox may list several installation defaults; an empty last entry must
+/// not hide the only profile that actually has a YouTube login.
 #[cfg(target_os = "linux")]
 pub fn read_firefox_youtube_cookies(home: &std::path::Path) -> Result<String, String> {
+    let profiles = firefox_profiles(home);
+    if profiles.is_empty() {
+        return Err(
+            "Не найден профиль Firefox. Войди в YouTube Music в Firefox и повтори импорт.".into(),
+        );
+    }
+    let mut selected = None;
+    for profile in profiles {
+        let jar = firefox_profile_cookies(&profile)?;
+        let header = crate::api::cookie_header(&jar);
+        let authenticated = header.split("; ").any(|pair| {
+            pair.split_once('=').is_some_and(|(name, value)| {
+                matches!(name, "SAPISID" | "__Secure-3PAPISID" | "__Secure-1PAPISID")
+                    && !value.is_empty()
+            })
+        });
+        if authenticated {
+            if selected.is_some() {
+                return Err("В Firefox несколько профилей с входом YouTube. Используй отдельное окно Google, чтобы выбрать аккаунт.".into());
+            }
+            selected = Some(jar);
+        }
+    }
+    selected.ok_or_else(|| "В профилях Firefox нет действующего входа YouTube Music. Сначала войди в music.youtube.com в Firefox.".into())
+}
+
+#[cfg(target_os = "linux")]
+fn firefox_profile_cookies(profile: &std::path::Path) -> Result<String, String> {
     use rusqlite::{Connection, OpenFlags};
     use std::time::{SystemTime, UNIX_EPOCH};
-
-    let profile = firefox_default_profile(home).ok_or_else(|| {
-        "Не найден профиль Firefox по умолчанию. Войди в YouTube в Firefox и повтори импорт."
-            .to_owned()
-    })?;
     let cookie_file = profile.join("cookies.sqlite");
     let canonical_file = std::fs::canonicalize(&cookie_file)
         .map_err(|_| "Не удалось открыть хранилище cookies Firefox".to_owned())?;
@@ -110,16 +137,32 @@ pub fn read_firefox_youtube_cookies(home: &std::path::Path) -> Result<String, St
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    let mut statement = connection
-        .prepare(
-            "SELECT host, path, isSecure, expiry, name, value, isHttpOnly
+    // Third-party partitions and containers must never overwrite the ordinary
+    // session's same-name cookies. Older synthetic/Firefox schemas may lack it.
+    let has_scopes = connection
+        .prepare("PRAGMA table_info(moz_cookies)")
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(|_| "В Firefox не найдено совместимое хранилище cookies".to_owned())?
+        .iter()
+        .any(|name| name == "originAttributes");
+    let scope = if has_scopes {
+        " AND originAttributes = ''"
+    } else {
+        ""
+    };
+    let query = format!("SELECT host, path, isSecure, expiry, name, value, isHttpOnly
              FROM moz_cookies
              WHERE lower(host) IN ('.youtube.com', 'youtube.com', '.music.youtube.com', 'music.youtube.com')
                AND length(host) <= 512 AND length(path) <= 4096
                AND length(name) <= 512 AND length(value) <= 4096
                AND (expiry = 0 OR expiry > ?1)
-             LIMIT 256",
-        )
+             {scope} LIMIT 256");
+    let mut statement = connection
+        .prepare(&query)
         .map_err(|_| "В Firefox не найдено совместимое хранилище cookies".to_owned())?;
     let rows = statement
         .query_map([now], |row| {
@@ -137,9 +180,6 @@ pub fn read_firefox_youtube_cookies(home: &std::path::Path) -> Result<String, St
     let rows = rows
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| "Не удалось прочитать cookies Firefox".to_owned())?;
-    if rows.is_empty() {
-        return Err("В профиле Firefox не найдены действующие cookies YouTube".into());
-    }
     let cookies = rows
         .iter()
         .map(|row| WebCookie {
@@ -156,14 +196,17 @@ pub fn read_firefox_youtube_cookies(home: &std::path::Path) -> Result<String, St
 }
 
 #[cfg(target_os = "linux")]
-fn firefox_default_profile(home: &std::path::Path) -> Option<std::path::PathBuf> {
-    let canonical_home = std::fs::canonicalize(home).ok()?;
+fn firefox_profiles(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(canonical_home) = std::fs::canonicalize(home) else {
+        return Vec::new();
+    };
     let roots = [
         ".mozilla/firefox",
         ".config/mozilla/firefox",
         "snap/firefox/common/.mozilla/firefox",
         ".var/app/org.mozilla.firefox/.mozilla/firefox",
     ];
+    let mut profiles = Vec::new();
     for relative_root in roots {
         let Ok(root) = std::fs::canonicalize(home.join(relative_root)) else {
             continue;
@@ -171,110 +214,87 @@ fn firefox_default_profile(home: &std::path::Path) -> Option<std::path::PathBuf>
         if !root.starts_with(&canonical_home) {
             continue;
         }
-        let config_path = root.join("profiles.ini");
-        let Ok(canonical_config_path) = std::fs::canonicalize(&config_path) else {
+        let Ok(config_path) = std::fs::canonicalize(root.join("profiles.ini")) else {
             continue;
         };
-        if !canonical_config_path.starts_with(&root)
-            || std::fs::metadata(&canonical_config_path)
-                .map(|metadata| metadata.len() > 64 * 1024)
+        if !config_path.starts_with(&root)
+            || std::fs::metadata(&config_path)
+                .map(|m| m.len() > 64 * 1024)
                 .unwrap_or(true)
         {
             continue;
         }
-        let Ok(config) = std::fs::read_to_string(canonical_config_path) else {
+        let Ok(config) = std::fs::read_to_string(config_path) else {
             continue;
         };
-        let Some(selected) = parse_firefox_default_path(&config) else {
-            continue;
-        };
-        let candidate = if selected.is_absolute() {
-            selected
-        } else {
-            root.join(selected)
-        };
-        let Ok(profile) = std::fs::canonicalize(candidate) else {
-            continue;
-        };
-        if !profile.starts_with(&root) || !profile.join("cookies.sqlite").is_file() {
-            continue;
-        }
-        let Ok(canonical_cookie_file) = std::fs::canonicalize(profile.join("cookies.sqlite"))
-        else {
-            continue;
-        };
-        if canonical_cookie_file.starts_with(&profile) {
-            return Some(profile);
+        for selected in parse_firefox_profile_paths(&config) {
+            let candidate = if selected.is_absolute() {
+                selected
+            } else {
+                root.join(selected)
+            };
+            let Ok(profile) = std::fs::canonicalize(candidate) else {
+                continue;
+            };
+            if !profile.starts_with(&root) || !profile.join("cookies.sqlite").is_file() {
+                continue;
+            }
+            let Ok(file) = std::fs::canonicalize(profile.join("cookies.sqlite")) else {
+                continue;
+            };
+            if file.starts_with(&profile) && !profiles.contains(&profile) {
+                profiles.push(profile);
+                if profiles.len() >= 32 {
+                    return profiles;
+                }
+            }
         }
     }
-    None
+    profiles
 }
 
 #[cfg(target_os = "linux")]
-fn parse_firefox_default_path(config: &str) -> Option<std::path::PathBuf> {
+fn parse_firefox_profile_paths(config: &str) -> Vec<std::path::PathBuf> {
     use std::path::PathBuf;
-
     let mut section = String::new();
-    let mut profile_default = None;
-    let mut install_default = None;
+    let mut installs = Vec::new();
+    let mut profiles = Vec::new();
     let mut path = None;
     let mut relative = true;
-    let mut is_default = false;
-
-    let finish = |section: &str,
-                  path: Option<String>,
-                  relative: bool,
-                  is_default: bool,
-                  profile_default: &mut Option<(PathBuf, bool)>,
-                  install_default: &mut Option<PathBuf>| {
-        let Some(path) = path else { return };
-        if section.starts_with("Profile") && is_default {
-            *profile_default = Some((PathBuf::from(path), relative));
-        } else if section.starts_with("Install") {
-            *install_default = Some(PathBuf::from(path));
-        }
-    };
-
+    let finish =
+        |section: &str, path: Option<String>, relative: bool, profiles: &mut Vec<PathBuf>| {
+            if section.starts_with("Profile") {
+                if let Some(path) = path {
+                    let path = PathBuf::from(path);
+                    if relative || path.is_absolute() {
+                        profiles.push(path);
+                    }
+                }
+            }
+        };
     for line in config.lines().map(str::trim) {
         if line.starts_with('[') && line.ends_with(']') {
-            finish(
-                &section,
-                path.take(),
-                relative,
-                is_default,
-                &mut profile_default,
-                &mut install_default,
-            );
+            finish(&section, path.take(), relative, &mut profiles);
             section = line[1..line.len() - 1].to_owned();
             relative = true;
-            is_default = false;
         } else if let Some((key, value)) = line.split_once('=') {
             match key.trim() {
-                "Path" => path = Some(value.trim().to_owned()),
                 "Default" if section.starts_with("Install") => {
-                    install_default = Some(PathBuf::from(value.trim()));
+                    installs.push(PathBuf::from(value.trim()))
                 }
+                "Path" => path = Some(value.trim().to_owned()),
                 "IsRelative" => relative = value.trim() != "0",
-                "Default" => is_default = value.trim() == "1",
                 _ => {}
             }
         }
     }
-    finish(
-        &section,
-        path,
-        relative,
-        is_default,
-        &mut profile_default,
-        &mut install_default,
-    );
-
-    // Firefox Install sections store a profile-relative path. A Profile section
-    // may instead designate an absolute path with IsRelative=0.
-    install_default.or_else(|| {
-        let (path, relative) = profile_default?;
-        (relative || path.is_absolute()).then_some(path)
-    })
+    finish(&section, path, relative, &mut profiles);
+    for path in profiles {
+        if !installs.contains(&path) {
+            installs.push(path);
+        }
+    }
+    installs
 }
 
 #[cfg(test)]
@@ -300,6 +320,23 @@ mod tests {
         ] {
             assert!(!login_url_allowed(&raw.parse().unwrap()), "{raw}");
         }
+    }
+
+    #[test]
+    fn oversized_cookie_row_cannot_truncate_the_next_valid_row() {
+        let large = "x".repeat(crate::api::COOKIE_JAR_LIMIT);
+        let cookies = [large.as_str(), "synthetic"].map(|value| WebCookie {
+            domain: ".youtube.com",
+            path: "/",
+            name: "SAPISID",
+            value,
+            expires_unix: None,
+            secure: true,
+            http_only: true,
+        });
+        let jar = youtube_cookies_to_netscape(&cookies);
+        assert!(jar.len() < crate::api::COOKIE_JAR_LIMIT);
+        assert_eq!(crate::api::cookie_header(&jar), "SAPISID=synthetic");
     }
 
     #[test]
@@ -344,7 +381,7 @@ mod tests {
     fn firefox_default_profile_parser_prefers_install_section() {
         let config = "[Profile0]\nName=old\nIsRelative=1\nPath=Profiles/old\nDefault=1\n\n[InstallABC]\nDefault=Profiles/current.default-release\n";
         assert_eq!(
-            parse_firefox_default_path(config).unwrap(),
+            parse_firefox_profile_paths(config)[0],
             std::path::PathBuf::from("Profiles/current.default-release")
         );
     }
@@ -397,6 +434,57 @@ mod tests {
         assert!(jar.contains("SAPISID\tsynthetic-session"));
         assert!(!jar.contains("must-not-export"));
         assert_eq!(std::fs::read_dir(&profile).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn firefox_import_finds_session_across_installs_without_mixing_scopes_or_profiles() {
+        use rusqlite::Connection;
+        let root = std::env::temp_dir().join(format!(
+            "neisora-firefox-multiple-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let firefox = root.join(".mozilla/firefox");
+        for profile in ["signed-in", "empty"] {
+            std::fs::create_dir_all(firefox.join(profile)).unwrap();
+            let db = Connection::open(firefox.join(profile).join("cookies.sqlite")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE moz_cookies (
+                host TEXT, path TEXT, isSecure INTEGER, expiry INTEGER,
+                name TEXT, value TEXT, isHttpOnly INTEGER, originAttributes TEXT
+            );",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            firefox.join("profiles.ini"),
+            "[InstallFIRST]\nDefault=signed-in\n[InstallLAST]\nDefault=empty\n",
+        )
+        .unwrap();
+        let db = Connection::open(firefox.join("signed-in/cookies.sqlite")).unwrap();
+        db.execute_batch("INSERT INTO moz_cookies VALUES
+            ('.youtube.com','/',1,0,'SAPISID','synthetic-session',1,''),
+            ('.youtube.com','/',1,0,'SAPISID','partition-must-not-overwrite',1,'partitionKey=(https,example.org)');").unwrap();
+        let jar = read_firefox_youtube_cookies(&root).unwrap();
+        assert!(jar.contains("synthetic-session"));
+        assert!(!jar.contains("partition-must-not-overwrite"));
+        let other = Connection::open(firefox.join("empty/cookies.sqlite")).unwrap();
+        other
+            .execute_batch(
+                "INSERT INTO moz_cookies VALUES
+            ('.youtube.com','/',1,0,'SAPISID','different-account',1,'');",
+            )
+            .unwrap();
+        assert!(read_firefox_youtube_cookies(&root)
+            .unwrap_err()
+            .starts_with("В Firefox несколько профилей"));
+        drop(other);
+        drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -213,24 +213,36 @@ impl Cache {
                     .total_cmp(&((b["duration"].as_f64().unwrap_or(0.0) / 1000.0 - duration).abs()))
             });
             for candidate in candidates.into_iter().take(2) {
-                let response = api
+                let id = match &candidate["id"] {
+                    Value::String(v) if v.len() <= 64 && !v.is_empty() => v.clone(),
+                    Value::Number(v) if v.is_u64() => v.to_string(),
+                    _ => continue,
+                };
+                let Some(key) = candidate["accesskey"].as_str().filter(|v| v.len() <= 512) else {
+                    continue;
+                };
+                let Ok(response) = api
                     .client
                     .get("https://lyrics.kugou.com/download")
                     .query(&[
                         ("ver", "1"),
                         ("client", "pc"),
-                        ("id", candidate["id"].as_str()?),
-                        ("accesskey", candidate["accesskey"].as_str()?),
+                        ("id", id.as_str()),
+                        ("accesskey", key),
                         ("fmt", "krc"),
                         ("charset", "utf8"),
                     ])
                     .timeout(Duration::from_secs(6))
                     .send()
                     .await
-                    .ok()?;
-                let data: Value = crate::network::json(response, crate::network::LYRICS_LIMIT)
-                    .await
-                    .ok()?;
+                else {
+                    continue;
+                };
+                let Ok(data) =
+                    crate::network::json::<Value>(response, crate::network::LYRICS_LIMIT).await
+                else {
+                    continue;
+                };
                 if let Some(lines) = data["content"].as_str().and_then(decode) {
                     return Some(Lyrics {
                         lines,

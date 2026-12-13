@@ -2,7 +2,6 @@ use crate::player::PlayerState;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
-    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -32,14 +31,14 @@ fn energy(value: &Value) -> f64 {
     }
 }
 pub fn spawn(
-    socket: PathBuf,
+    socket: crate::transport::Endpoint,
     enabled: Arc<AtomicBool>,
     state: Arc<Mutex<PlayerState>>,
     wake: Arc<Notify>,
     events: crate::player_events::PlayerEvents,
 ) {
     tokio::spawn(async move {
-        let Ok(stream) = crate::mpv_ipc::connect(&socket).await else {
+        let Ok(stream) = crate::transport::connect(&socket).await else {
             return;
         };
         let (reader, mut writer) = tokio::io::split(stream);
@@ -77,7 +76,7 @@ pub fn spawn(
                 break;
             };
             if enabled.load(Ordering::Relaxed) {
-                let gain = (s.volume / 100.0).clamp(0.0, 1.0).sqrt();
+                let gain = if s.volume > 0.0 { 1.0 } else { 0.0 };
                 events.publish(crate::player_events::PlayerEvent::AudioLevel(Level {
                     rms: energy(&v["data"]["lavfi.astats.Overall.RMS_level"]) * gain,
                     peak: energy(&v["data"]["lavfi.astats.Overall.Peak_level"]) * gain,

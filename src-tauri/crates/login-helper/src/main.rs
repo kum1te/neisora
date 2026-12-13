@@ -50,7 +50,13 @@ mod linux {
         });
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
 
-        window.set_title("Вход в YouTube Music — neisora");
+        window.set_title(
+            if std::env::var("NEISORA_LANGUAGE").as_deref() == Ok("en") {
+                "Sign in to YouTube Music — neisora"
+            } else {
+                "Вход в YouTube Music — neisora"
+            },
+        );
         window.set_default_size(520, 740);
         window.add(&view);
         window.connect_delete_event(|_, _| {
@@ -145,15 +151,19 @@ mod linux {
         Ok(())
     }
 }
+#[cfg(any(windows, target_os = "macos"))]
+mod desktop;
 fn main() {
+    #[cfg(target_os = "linux")]
+    neisora_core::platform::configure_webkit_graphics();
     #[cfg(target_os = "linux")]
     if linux::run().is_err() {
         eprintln!("neisora login surface failed");
         std::process::exit(1);
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        eprintln!("native login helper currently supports Linux only");
+    #[cfg(any(windows, target_os = "macos"))]
+    if desktop::run().is_err() {
+        eprintln!("neisora login surface failed");
         std::process::exit(1);
     }
 }

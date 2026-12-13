@@ -87,6 +87,21 @@ impl Diagnostics {
 fn classify(error: &str) -> Code {
     // The string is inspected only to produce an enum; never retained or serialized.
     let error = error.to_lowercase();
+    // The native extractor deliberately returns allowlisted classes instead of
+    // raw provider errors. Preserve their meaning in the shared report as well.
+    if let Some(native) = error.strip_prefix("native_extractor:") {
+        match native {
+            "session_verification_required" | "login_required" | "playability_rejected" => {
+                return Code::AccessDenied;
+            }
+            "missing_audio_formats" | "provider_rejected" => return Code::Unavailable,
+            "player_script_unavailable"
+            | "challenge_unavailable"
+            | "youtube_config_unavailable"
+            | "response_mismatch" => return Code::Component,
+            _ => {}
+        }
+    }
     if error.contains("timeout") || error.contains("вовремя") || error.contains("ожидания")
     {
         Code::Timeout
@@ -112,6 +127,49 @@ fn classify(error: &str) -> Code {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_extractor_classes_keep_the_reason_without_provider_details() {
+        let log = Diagnostics::default();
+        for class in [
+            "session_verification_required",
+            "login_required",
+            "playability_rejected",
+            "missing_audio_formats",
+            "challenge_unavailable",
+            "response_mismatch",
+        ] {
+            log.record(
+                Stage::Resolve,
+                Outcome::Failed,
+                Some(&format!("native_extractor:{class}")),
+            );
+        }
+        let report = serde_json::to_value(log.snapshot()).unwrap();
+        let codes: Vec<_> = report
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["code"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                "access_denied",
+                "access_denied",
+                "access_denied",
+                "unavailable",
+                "component",
+                "component"
+            ]
+        );
+        let report = report.to_string();
+        assert!(!report.contains("native_extractor"));
+        assert!(!report.contains("session_verification"));
+        assert!(matches!(
+            classify("native_extractor:unrecognized https://example.test/PRIVATE"),
+            Code::Unknown
+        ));
+    }
     #[test]
     fn report_is_bounded_and_drops_private_error_details() {
         let log = Diagnostics::default();

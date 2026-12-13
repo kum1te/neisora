@@ -63,6 +63,7 @@ pub fn presets() -> Vec<Theme> {
 #[serde(default)]
 pub struct VisualizerPreferences {
     pub mode: String,
+    pub sensitivity: f64,
     pub intensity: f64,
     pub speed: f64,
 }
@@ -70,6 +71,7 @@ impl Default for VisualizerPreferences {
     fn default() -> Self {
         Self {
             mode: "ribbon".into(),
+            sensitivity: 0.45,
             intensity: 0.55,
             speed: 1.0,
         }
@@ -111,7 +113,8 @@ fn valid_color(s: &str) -> bool {
 }
 fn valid_preferences(p: &Preferences) -> bool {
     ["classic", "frosted"].contains(&p.interface_style.as_str())
-        && ["off", "ribbon", "rings", "waves"].contains(&p.visualizer.mode.as_str())
+        && ["off", "ribbon", "rings", "waves", "orbit", "dunes"].contains(&p.visualizer.mode.as_str())
+        && (0.0..=1.0).contains(&p.visualizer.sensitivity)
         && p.visualizer.intensity.is_finite()
         && (0.0..=1.0).contains(&p.visualizer.intensity)
         && p.visualizer.speed.is_finite()

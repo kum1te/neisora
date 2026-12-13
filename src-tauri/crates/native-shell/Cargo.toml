@@ -15,7 +15,7 @@ dirs = "5"
 tokio = { version = "1", features = ["full"] }
 url = "2"
 rfd = { version = "=0.17.2", default-features = false, features = ["xdg-portal"] }
-neisora-player = { path = "../player-core", features = ["native-mpv", "native-only-extractor"] }
+neisora-player = { path = "../player-core", features = ["native-mpv", "native-only-extractor", "linux-mpris"] }
 slint = { version = "=1.18.1", default-features = false, features = [
     "std",
     "backend-winit",

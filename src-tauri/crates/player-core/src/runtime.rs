@@ -102,24 +102,11 @@ pub fn command(name: &str) -> Result<tokio::process::Command, String> {
     Ok(command)
 }
 
-/// Called before GTK or async workers start. Other Linux GPUs keep WebKit defaults.
-pub fn configure_graphics() {
-    let mode = std::env::var("NEISORA_RENDERER").unwrap_or_else(|_| "auto".into());
-    match mode.as_str() {
-        "native" => std::env::remove_var("WEBKIT_DISABLE_DMABUF_RENDERER"),
-        "safe" => std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1"),
-        _ if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
-            && std::env::var_os("WAYLAND_DISPLAY").is_some()
-            && std::path::Path::new("/sys/module/nvidia").exists() =>
-        {
-            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
-        }
-        _ => (),
-    }
-}
-pub fn safe_renderer() -> bool {
-    std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER").is_ok_and(|v| v == "1")
-}
+// Keep the shipped shell's renderer API while the isolated login helper uses
+// the same platform policy without depending on the playback crate.
+pub use neisora_core::platform::{
+    configure_webkit_graphics as configure_graphics, safe_webkit_renderer as safe_renderer,
+};
 
 #[cfg(all(test, windows))]
 mod windows_tests {

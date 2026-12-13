@@ -1,0 +1,25 @@
+[package]
+name = "neisora-qt"
+version = "0.1.0-rc.11"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+build = "build.rs"
+
+[features]
+ui-fixtures = []
+
+[dependencies]
+neisora-core = { path = "../app-core" }
+neisora-player = { path = "../player-core", features = ["native-mpv", "native-only-extractor", "linux-mpris"] }
+serde_json = "1"
+rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+dirs = "5"
+url = "2"
+
+
+[target.'cfg(target_os = "linux")'.dependencies]
+neisora-core = { path = "../app-core", features = ["native-avif"] }
+ashpd = { version = "=0.11.1", default-features = false, features = ["tokio"] }

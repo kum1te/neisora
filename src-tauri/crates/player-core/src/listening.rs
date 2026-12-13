@@ -57,6 +57,7 @@ struct Endpoints {
     playback: Url,
     watchtime: Url,
     version: String,
+    client_name: &'static str,
     registered: bool,
     cpn: String,
     account: u64,
@@ -198,7 +199,7 @@ fn endpoint(raw: &str, path: &str, id: &str) -> Result<Url, String> {
         .map_err(|_| "Некорректный адрес статистики YouTube")?;
     Ok(url)
 }
-fn stats_url(base: &Url, report: &Report, version: &str, playback: bool) -> Url {
+fn stats_url(base: &Url, report: &Report, version: &str, client_name: &str, playback: bool) -> Url {
     let mut url = base.clone();
     const OWNED: &[&str] = &[
         "ver", "c", "cver", "cbrver", "cpn", "st", "et", "cmt", "final", "rt", "rtn",
@@ -212,7 +213,7 @@ fn stats_url(base: &Url, report: &Report, version: &str, playback: bool) -> Url 
     let mut q = url.query_pairs_mut();
     q.extend_pairs(retained);
     q.append_pair("ver", "2")
-        .append_pair("c", "WEB_REMIX")
+        .append_pair("c", client_name)
         .append_pair("cver", version)
         .append_pair("cbrver", version)
         .append_pair("cpn", &report.identity.cpn)
@@ -311,6 +312,10 @@ impl Listening {
             state: match self.state.load(Ordering::SeqCst) {
                 1 => "sent",
                 2 => "failed",
+                3 => "unavailable",
+                4 => "login",
+                5 => "rejected",
+                6 => "limited",
                 _ => "waiting",
             },
         }
@@ -474,7 +479,14 @@ impl Listening {
             let result = tokio::select! {v=job=>Some(v),_=this.api.session_changed(report.identity.account)=>None,_=this.preference_changed(report.identity.preference)=>None};
             if let Some(result) = result {
                 if this.current(&report.identity) {
-                    this.set_state(if result.is_ok() { 1 } else { 2 });
+                    this.set_state(match result.as_ref().err().map(String::as_str) {
+                        None => 1,
+                        Some("YouTube не вернул учёт прослушивания") => 3,
+                        Some("Нужен повторный вход в YouTube") => 4,
+                        Some("YouTube отклонил учёт прослушивания") => 5,
+                        Some("Лимит запросов YouTube") => 6,
+                        _ => 2,
+                    });
                 }
             }
             if report.final_report {
@@ -493,7 +505,8 @@ impl Listening {
             .iter()
             .any(|e| e.cpn == key.cpn && e.account == key.account && e.preference == key.preference)
         {
-            let (value, version) = self.api.listening_player(&key.id, key.account).await?;
+            let (value, version, client_name) =
+                self.api.listening_player(&key.id, key.account).await?;
             let get = |name: &str, path: &str| {
                 endpoint(
                     value["playbackTracking"][name]["baseUrl"]
@@ -507,6 +520,7 @@ impl Listening {
                 playback: get("videostatsPlaybackUrl", "/api/stats/playback")?,
                 watchtime: get("videostatsWatchtimeUrl", "/api/stats/watchtime")?,
                 version,
+                client_name,
                 registered: false,
                 cpn: key.cpn.clone(),
                 account: key.account,
@@ -528,7 +542,13 @@ impl Listening {
             self.api
                 .listening_stats(
                     client,
-                    stats_url(&endpoints.playback, report, &endpoints.version, true),
+                    stats_url(
+                        &endpoints.playback,
+                        report,
+                        &endpoints.version,
+                        endpoints.client_name,
+                        true,
+                    ),
                     key.account,
                 )
                 .await?;
@@ -540,7 +560,13 @@ impl Listening {
         self.api
             .listening_stats(
                 client,
-                stats_url(&endpoints.watchtime, report, &endpoints.version, false),
+                stats_url(
+                    &endpoints.watchtime,
+                    report,
+                    &endpoints.version,
+                    endpoints.client_name,
+                    false,
+                ),
                 key.account,
             )
             .await
@@ -660,7 +686,7 @@ mod tests {
             elapsed: 5.,
             position: 103.,
         };
-        let pairs = stats_url(&base, &report, "1.20261020", false)
+        let pairs = stats_url(&base, &report, "1.20261020", "WEB_REMIX", false)
             .query_pairs()
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect::<std::collections::HashMap<_, _>>();
@@ -671,7 +697,7 @@ mod tests {
         assert_eq!(pairs["ei"], "server");
         report.spans.clear();
         report.final_report = true;
-        let url = stats_url(&base, &report, "1.20261020", false);
+        let url = stats_url(&base, &report, "1.20261020", "WEB_REMIX", false);
         let pairs = url
             .query_pairs()
             .collect::<std::collections::HashMap<_, _>>();
@@ -800,7 +826,7 @@ mod tests {
                 .iter()
                 .filter(|r| r["path"] == "/youtubei/v1/player")
                 .count(),
-            1
+            2
         );
         assert_eq!(
             records
@@ -814,6 +840,7 @@ mod tests {
             .filter(|r| r["path"] == "/api/stats/watchtime")
             .collect();
         assert_eq!(times.len(), 2);
+        assert_eq!(times[0]["query"]["c"][0], "ANDROID_MUSIC");
         assert_eq!(times[0]["query"]["st"][0], "0.000");
         assert_eq!(times[0]["query"]["et"][0], "1.250");
         assert_eq!(times[1]["query"]["st"][0], "100.000");

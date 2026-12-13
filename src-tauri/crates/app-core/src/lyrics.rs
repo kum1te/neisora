@@ -84,7 +84,7 @@ impl Default for LyricsCache {
 
 pub fn parse_lrc(lrc: &str) -> Vec<Line> {
     let mut lines = Vec::new();
-    let mut offset = 0.0;
+    let mut offset: f64 = 0.0;
     for raw in lrc.lines() {
         if let Some(v) = raw
             .trim()
@@ -105,9 +105,16 @@ pub fn parse_lrc(lrc: &str) -> Vec<Line> {
             let Some((m, s)) = stamp.split_once(':') else {
                 break;
             };
-            let (Ok(m), Ok(s)) = (m.parse::<f64>(), s.parse::<f64>()) else {
+            let (Ok(m), Ok(s)) = (m.parse::<f64>(), s.replace(',', ".").parse::<f64>()) else {
                 break;
             };
+            if !m.is_finite()
+                || !(0.0..=10080.).contains(&m)
+                || !(0.0..60.).contains(&s)
+                || !offset.is_finite()
+            {
+                break;
+            }
             stamps.push((m * 60.0 + s + offset).max(0.0));
             rest = tail;
         }
@@ -271,15 +278,57 @@ pub(crate) fn artists(artist: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .collect()
 }
+// Music card subtitles can begin with a media type and end with album/views.
+pub fn performer(credit: &str) -> &str {
+    let mut parts = credit.split('•').map(str::trim);
+    let first = parts.next().unwrap_or("");
+    match normalized(first).as_str() {
+        "композиция"
+        | "трек"
+        | "видео"
+        | "клип"
+        | "сингл"
+        | "песня"
+        | "song"
+        | "track"
+        | "video"
+        | "music video"
+        | "single" => parts.next().unwrap_or(first),
+        _ => first,
+    }
+}
 pub(crate) fn primary_artist(artist: &str) -> String {
-    artists(artist.split('•').next().unwrap_or(artist))
+    artists(performer(artist))
         .into_iter()
         .next()
         .unwrap_or_default()
 }
 pub(crate) fn clean_title(title: &str, artist: &str) -> String {
     let labels = regex::Regex::new(r"(?i)[\[(](?:official[^\])]*|lyrics?|lyric video|music video|audio|video|клип|официальный[^\])]*|текст песни|(?:feat\.?|ft\.?)\s+[^\])]+)[\])]").unwrap();
-    let cleaned = labels.replace_all(title, "");
+    // Keep version markers, including those inside "Official Live Video".
+    let cleaned = labels.replace_all(title, |c: &regex::Captures| {
+        let marker = normalized(&c[0]);
+        if [
+            "live",
+            "remix",
+            "sped up",
+            "slowed",
+            "acoustic",
+            "instrumental",
+            "nightcore",
+            "лайв",
+            "ремикс",
+        ]
+        .iter()
+        .any(|m| marker.contains(m))
+        {
+            c[0].to_owned()
+        } else {
+            String::new()
+        }
+    });
+    let feat = regex::Regex::new(r"(?i)\s+(?:feat\.?|ft\.?)\s+[^()\[\]–—-]+$").unwrap();
+    let cleaned = feat.replace(&cleaned, "");
     let suffix = regex::Regex::new(
         r"(?i)\s*[-–—|]\s*(?:official(?: music)? (?:video|audio)|lyrics?|клип)\s*$",
     )
@@ -304,7 +353,7 @@ pub(crate) fn artist_matches(expected: &str, actual: &str) -> bool {
     })
 }
 pub(crate) fn identities(title: &str, artist: &str) -> Vec<(String, String)> {
-    let artist = artist.split('•').next().unwrap_or(artist).trim();
+    let artist = performer(artist);
     let mut pairs = vec![(clean_title(title, artist), artist.to_owned())];
     // A video uploader may not be the performer. Treat its title prefix as an
     // alternate identity only; providers still have to confirm title AND artist.
@@ -581,23 +630,29 @@ impl LyricsCache {
         let data = api.request("next", json!({"videoId":id})).await.ok()?;
         let endpoint = lyrics_endpoint(&data)?;
         // Only browseId is portable to Android. Web-specific endpoint configs cause HTTP 400.
-        let mobile = api
-            .mobile_lyrics(json!({"browseId":endpoint["browseId"]}))
-            .await
-            .ok()
-            .as_ref()
-            .and_then(youtube_lyrics);
+        let mobile = tokio::time::timeout(
+            Duration::from_secs(4),
+            api.mobile_lyrics(json!({"browseId":endpoint["browseId"]})),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .as_ref()
+        .and_then(youtube_lyrics);
         if mobile.as_ref().is_some_and(|v| v.synced) {
             return mobile;
         }
-        if mobile.is_some() {
-            return mobile;
-        }
-        api.request("browse", endpoint)
+        let web = tokio::time::timeout(Duration::from_secs(3), api.request("browse", endpoint))
             .await
             .ok()
+            .and_then(Result::ok)
             .as_ref()
-            .and_then(youtube_lyrics)
+            .and_then(youtube_lyrics);
+        if web.as_ref().is_some_and(|v| v.synced) {
+            web
+        } else {
+            mobile.or(web)
+        }
     }
     async fn library_request(
         &self,
@@ -645,57 +700,38 @@ impl LyricsCache {
     }
     async fn lrclib(&self, api: &Api, title: &str, artist: &str, duration: f64) -> Option<Lyrics> {
         let title = clean_title(title, artist);
-        let full_artist = artist.split('•').next().unwrap_or(artist).trim();
+        let full_artist = performer(artist);
         let primary = primary_artist(artist);
-        let mut candidates = Vec::new();
-        if let Some(results) = self
-            .search(api, &[("track_name", &title), ("artist_name", full_artist)])
-            .await
-        {
-            candidates.extend(results);
-            if let Some(result) =
-                best_result(&candidates, &title, full_artist, duration).filter(|v| v.synced)
-            {
-                return Some(result);
-            }
-        }
+        let query = format!("{} {}", normalized(&primary), normalized(&title));
+        let mut queries = vec![vec![
+            ("track_name", title.as_str()),
+            ("artist_name", full_artist),
+        ]];
         if normalized(full_artist) != normalized(&primary) {
-            if let Some(results) = self
-                .search(api, &[("track_name", &title), ("artist_name", &primary)])
-                .await
-            {
-                candidates.extend(results);
-                if let Some(result) =
-                    best_result(&candidates, &title, full_artist, duration).filter(|v| v.synced)
-                {
-                    return Some(result);
+            queries.push(vec![
+                ("track_name", title.as_str()),
+                ("artist_name", primary.as_str()),
+            ]);
+        }
+        queries.push(vec![("q", query.trim())]);
+        queries.push(vec![("track_name", title.as_str())]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(7);
+        let mut plain = None;
+        for fields in queries {
+            // An unresponsive secondary query must not discard an earlier plain match.
+            let Ok(results) = tokio::time::timeout_at(deadline, self.search(api, &fields)).await
+            else {
+                break;
+            };
+            let Some(results) = results else { continue };
+            if let Some(lyrics) = best_result(&results, &title, full_artist, duration) {
+                if lyrics.synced {
+                    return Some(lyrics);
                 }
+                plain.get_or_insert(lyrics);
             }
         }
-        // A broader title search finds entries whose artist spelling includes extra credits.
-        if let Some(results) = self.search(api, &[("track_name", &title)]).await {
-            candidates.extend(results);
-        }
-        if let Some(result) =
-            best_result(&candidates, &title, full_artist, duration).filter(|v| v.synced)
-        {
-            return Some(result);
-        }
-        if let Some(record) = self
-            .library_request(
-                api,
-                "get",
-                &[
-                    ("track_name", title.as_str()),
-                    ("artist_name", full_artist),
-                    ("duration", &duration.round().to_string()),
-                ],
-            )
-            .await
-        {
-            candidates.push(record);
-        }
-        best_result(&candidates, &title, full_artist, duration)
+        plain
     }
     pub async fn get(
         &self,
@@ -752,15 +788,32 @@ impl LyricsCache {
             }
             original
         });
-        let library = tokio::time::timeout(
-            Duration::from_secs(12),
-            self.lrclib(
-                api,
-                recording.as_ref().map_or(title.as_str(), |r| &r.title),
-                recording.as_ref().map_or(artist.as_str(), |r| &r.artist),
-                recording.as_ref().map_or(duration, |r| r.duration),
-            ),
-        );
+        let library = tokio::time::timeout(Duration::from_secs(15), async {
+            let mut ids = identities(&title, &artist);
+            let audio_duration = recording.as_ref().map_or(duration, |r| r.duration);
+            if let Some(r) = &recording {
+                ids.insert(0, (r.title.clone(), r.artist.clone()));
+            }
+            let mut tried = std::collections::HashSet::new();
+            let mut plain = None;
+            for (name, credits) in ids {
+                if name.is_empty()
+                    || credits.is_empty()
+                    || !tried.insert((normalized(&name), normalized(&credits)))
+                {
+                    continue;
+                }
+                let result = self.lrclib(api, &name, &credits, audio_duration).await;
+                if result.as_ref().is_some_and(|v| v.synced) {
+                    return result;
+                }
+                plain = plain.or(result);
+                if tried.len() >= 2 {
+                    break;
+                }
+            }
+            plain
+        });
         tokio::pin!(native, library);
         let result = tokio::select! {
             value = &mut native => {
@@ -817,6 +870,8 @@ mod tests {
     }
     #[test]
     fn lrc_handles_repeated_timestamps_and_offset() {
+        assert_eq!(parse_lrc("[00:05,25]line")[0].time, 5.25);
+        assert!(parse_lrc("[01:NaN]bad").is_empty());
         let lines = parse_lrc("[offset:-500]\n[00:12.25][00:22.50]Same line\n[01:02.003]Next");
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].time, 11.75);
@@ -872,6 +927,14 @@ mod tests {
         assert!(!plain.contains("<a"));
         assert!(!plain.contains("bad()"));
         assert!(!plain.contains("Heading"));
+    }
+    #[test]
+    fn music_card_labels_are_not_artists() {
+        assert_eq!(primary_artist("Композиция • Niko B • Album"), "Niko B");
+        assert_eq!(primary_artist("Song • Artist - Topic • Album"), "Artist");
+        assert_eq!(clean_title("Song feat. Artist", "Someone"), "Song");
+        assert_ne!(clean_title("Song (Official Live Video)", "Artist"), "Song");
+        assert_ne!(clean_title("Song (Remix)", "Artist"), "Song");
     }
     #[test]
     fn joint_credits_video_prefixes_and_endpoint_variants() {

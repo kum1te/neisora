@@ -8,7 +8,10 @@ use neisora_core::{
     model::{Item, Queue},
     queue as queue_ops,
 };
-use std::{hash::BuildHasher, sync::Mutex};
+use std::{
+    hash::BuildHasher,
+    sync::{Arc, Mutex},
+};
 
 const RADIO_HISTORY: usize = 40;
 
@@ -69,22 +72,40 @@ pub enum QueueAction {
 }
 
 #[derive(Clone, Debug)]
-pub struct QueueSnapshot {
-    pub queue: Option<Queue>,
+pub struct QueueSnapshot<T = Queue> {
+    pub queue: Option<T>,
     pub index: usize,
     pub queue_generation: u64,
     pub playback_generation: u64,
     pub player_generation: Option<u64>,
+    /// A station/queue lifetime, unaffected by row edits or radio-tail refreshes.
+    pub radio_generation: u64,
 }
 
+impl QueueSnapshot<Arc<Queue>> {
+    pub fn into_owned(self) -> QueueSnapshot {
+        let view = self;
+        QueueSnapshot {
+            queue: view.queue.map(Arc::unwrap_or_clone),
+            index: view.index,
+            queue_generation: view.queue_generation,
+            playback_generation: view.playback_generation,
+            player_generation: view.player_generation,
+            radio_generation: view.radio_generation,
+        }
+    }
+}
 #[derive(Default)]
 struct State {
-    queue: Option<Queue>,
+    queue: Option<Arc<Queue>>,
     index: usize,
     queue_generation: u64,
     playback_generation: u64,
     continuation_generation: u64,
     player_generation: Option<u64>,
+    radio_generation: u64,
+    pending_radio_skip: Option<SkipSignal>,
+    playback_history: Vec<Item>,
 }
 
 /// Framework-neutral queue owner used by native desktop shells.
@@ -93,18 +114,75 @@ pub struct QueueOwner {
     state: Mutex<State>,
 }
 
+/// One consistent progress sample, independent of the number of queued tracks.
+pub struct PlaybackView {
+    pub item: Option<Item>,
+    pub playback_generation: u64,
+    pub player_generation: Option<u64>,
+}
+
 impl QueueOwner {
-    pub fn snapshot(&self) -> QueueSnapshot {
-        let state = self
-            .state
+    fn read(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn matches_snapshot<T>(&self, snapshot: &QueueSnapshot<T>) -> bool {
+        let state = self.read();
+        state.queue_generation == snapshot.queue_generation
+            && state.playback_generation == snapshot.playback_generation
+            && state.player_generation == snapshot.player_generation
+    }
+
+    pub fn playback_view(&self) -> PlaybackView {
+        let state = self.read();
+        PlaybackView {
+            item: state
+                .queue
+                .as_ref()
+                .and_then(|q| q.items.get(state.index))
+                .cloned(),
+            playback_generation: state.playback_generation,
+            player_generation: state.player_generation,
+        }
+    }
+
+    pub fn playback_generation(&self) -> u64 {
+        self.read().playback_generation
+    }
+    pub fn queue_generation(&self) -> u64 {
+        self.read().queue_generation
+    }
+    pub fn has_queue(&self) -> bool {
+        self.read().queue.is_some()
+    }
+
+    /// The predicate runs under the queue lock and must not re-enter the owner.
+    pub fn find_item(&self, matches: impl Fn(&Item) -> bool) -> Option<Item> {
+        self.read()
+            .queue
+            .as_ref()?
+            .items
+            .iter()
+            .find(|item| matches(item))
+            .cloned()
+    }
+
+    pub fn snapshot(&self) -> QueueSnapshot {
+        self.shared_snapshot().into_owned()
+    }
+
+    /// Readers share immutable rows. Edits detach only while a reader is live.
+    pub fn shared_snapshot(&self) -> QueueSnapshot<Arc<Queue>> {
+        let state = self.read();
         QueueSnapshot {
             queue: state.queue.clone(),
             index: state.index,
             queue_generation: state.queue_generation,
             playback_generation: state.playback_generation,
             player_generation: state.player_generation,
+            radio_generation: state.radio_generation,
         }
     }
 
@@ -115,6 +193,9 @@ impl QueueOwner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.queue = None;
+        state.playback_history.clear();
+        state.radio_generation = state.radio_generation.wrapping_add(1).max(1);
+        state.pending_radio_skip = None;
         state.index = 0;
         state.queue_generation = state.queue_generation.wrapping_add(1).max(1);
         state.playback_generation = state.playback_generation.wrapping_add(1).max(1);
@@ -171,32 +252,36 @@ impl QueueOwner {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let queue = state.queue.as_ref()?;
-        if index >= queue.items.len() {
+        select_locked(&mut state, index, true)
+    }
+
+    /// Whether Previous can choose a different occurrence, rather than restart.
+    pub fn can_previous(&self) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.queue.is_some() && (state.index > 0 || !state.playback_history.is_empty())
+    }
+
+    /// Follow the actual playback path. The bounded history is not persisted.
+    pub fn previous(&self) -> Option<PlaybackRequest> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        previous_locked(&mut state)
+    }
+
+    pub fn previous_if_current(&self, playback_generation: u64) -> Option<PlaybackRequest> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.playback_generation != playback_generation {
             return None;
         }
-        let old_occurrences: Vec<_> = queue
-            .items
-            .iter()
-            .map(|item| (item.id.clone(), item.queue_key.clone()))
-            .collect();
-        state.index = index;
-        let (queue, index) = queue_ops::compact_queue(state.queue.take()?, index, RADIO_HISTORY);
-        state.queue = Some(queue_ops::normalize_radio(queue, index));
-        state.index = index;
-        let new_occurrences: Vec<_> = state
-            .queue
-            .as_ref()
-            .unwrap()
-            .items
-            .iter()
-            .map(|item| (item.id.clone(), item.queue_key.clone()))
-            .collect();
-        if new_occurrences != old_occurrences {
-            state.queue_generation = state.queue_generation.wrapping_add(1).max(1);
-            state.continuation_generation = state.continuation_generation.wrapping_add(1).max(1);
-        }
-        Some(begin_play(&mut state, PlayReason::Selection, false, None))
+        previous_locked(&mut state)
     }
 
     pub fn advance(&self, reason: AdvanceReason, repeat: RepeatMode) -> QueueAction {
@@ -204,6 +289,24 @@ impl QueueOwner {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        advance_state(&mut state, reason, repeat)
+    }
+
+    /// Retry an advancement after a concurrent page append/edit, never after
+    /// another selection has already replaced the active playback request.
+    pub fn advance_if_current(
+        &self,
+        playback_generation: u64,
+        reason: AdvanceReason,
+        repeat: RepeatMode,
+    ) -> QueueAction {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.playback_generation != playback_generation {
+            return QueueAction::Finished;
+        }
         advance_state(&mut state, reason, repeat)
     }
 
@@ -231,7 +334,7 @@ impl QueueOwner {
         {
             return false;
         }
-        let Some(queue) = state.queue.as_mut() else {
+        let Some(queue) = state.queue.as_mut().map(Arc::make_mut) else {
             return false;
         };
         if queue.continuation.as_ref() != Some(&token.endpoint) {
@@ -258,12 +361,21 @@ impl QueueOwner {
 
     /// Get the current finite-queue continuation without advancing playback.
     pub fn shuffle_continuation(&self) -> Option<ContinuationToken> {
+        self.continuation_token(true)
+    }
+
+    /// Get an existing provider/local continuation for an explicit More action.
+    pub fn queue_continuation(&self) -> Option<ContinuationToken> {
+        self.continuation_token(false)
+    }
+
+    fn continuation_token(&self, finite_only: bool) -> Option<ContinuationToken> {
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let queue = state.queue.as_ref()?;
-        if queue.dynamic || state.index >= queue.items.len() {
+        if (finite_only && queue.dynamic) || state.index >= queue.items.len() {
             return None;
         }
         Some(ContinuationToken {
@@ -279,6 +391,16 @@ impl QueueOwner {
     /// Append a queue page for finite-queue shuffle, while rejecting replies
     /// made stale by playback, queue edits or another continuation request.
     pub fn apply_shuffle_continuation(&self, token: ContinuationToken, page: Queue) -> bool {
+        self.append_queue_page(token, page, true)
+    }
+
+    /// Append without selecting a track or emitting a skip, for finite queues
+    /// and radio alike. Invalidate old row commands/Undo as for finite shuffle.
+    pub fn apply_queue_continuation(&self, token: ContinuationToken, page: Queue) -> bool {
+        self.append_queue_page(token, page, false)
+    }
+
+    fn append_queue_page(&self, token: ContinuationToken, page: Queue, finite_only: bool) -> bool {
         let mut state = self
             .state
             .lock()
@@ -289,10 +411,10 @@ impl QueueOwner {
         {
             return false;
         }
-        let Some(queue) = state.queue.as_mut() else {
+        let Some(queue) = state.queue.as_mut().map(Arc::make_mut) else {
             return false;
         };
-        if queue.dynamic || queue.continuation.as_ref() != Some(&token.endpoint) {
+        if (finite_only && queue.dynamic) || queue.continuation.as_ref() != Some(&token.endpoint) {
             return false;
         }
         append_continuation(queue, &page);
@@ -304,7 +426,7 @@ impl QueueOwner {
     /// Shuffle only the unplayed tail of a complete finite queue. The current
     /// occurrence and intentional duplicate entries remain in place.
     pub fn shuffle(&self) -> bool {
-        let snapshot = self.snapshot();
+        let snapshot = self.shared_snapshot();
         self.shuffle_if_current(snapshot.queue_generation, snapshot.playback_generation)
     }
 
@@ -331,7 +453,7 @@ impl QueueOwner {
             let width = upper as u128 + 1;
             ((random.hash_one(nonce) as u128 * width) >> 64) as usize
         });
-        state.queue = Some(updated);
+        state.queue = Some(Arc::new(updated));
         state.queue_generation = state.queue_generation.wrapping_add(1).max(1);
         state.continuation_generation = state.continuation_generation.wrapping_add(1).max(1);
         true
@@ -345,13 +467,69 @@ impl QueueOwner {
         if state.queue_generation != queue_generation {
             return false;
         }
-        let Some(queue) = state.queue.as_mut() else {
+        let Some(queue) = state.queue.as_mut().map(Arc::make_mut) else {
             return false;
         };
         if let (Some(current), Some(updated)) = (queue.context.as_object_mut(), context.as_object())
         {
             current.extend(updated.clone());
         }
+        true
+    }
+
+    /// Serialized skip replies may advance server context after another skip,
+    /// but only the reply for current playback may rebuild the visible tail.
+    /// Ordinary row edits preserve the station lifetime and intentional additions.
+    pub fn apply_radio_reply(
+        &self,
+        radio_generation: u64,
+        playback_generation: u64,
+        updated: &Queue,
+    ) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.radio_generation != radio_generation {
+            return false;
+        }
+        let current_playback = state.playback_generation;
+        let index = state.index;
+        let Some(queue) = state
+            .queue
+            .as_mut()
+            .map(Arc::make_mut)
+            .filter(|q| q.dynamic)
+        else {
+            return false;
+        };
+        if let (Some(context), Some(next)) =
+            (queue.context.as_object_mut(), updated.context.as_object())
+        {
+            context.extend(next.clone());
+        }
+        if current_playback != playback_generation {
+            return false;
+        }
+        let context = queue.context.clone();
+        let first = queue
+            .items
+            .iter()
+            .chain(updated.items.iter())
+            .map(queue_ops::queue_item_id)
+            .max()
+            .unwrap_or_default()
+            .saturating_add(1);
+        let Some((mut queue, index, _)) = queue_ops::refresh_radio(queue, index, updated, first)
+        else {
+            return false;
+        };
+        queue.selected = index;
+        queue.context = context;
+        state.queue = Some(Arc::new(queue));
+        state.index = index;
+        state.queue_generation = state.queue_generation.wrapping_add(1).max(1);
+        state.continuation_generation = state.continuation_generation.wrapping_add(1).max(1);
         true
     }
 
@@ -363,19 +541,19 @@ impl QueueOwner {
         let Some(queue) = state.queue.as_ref() else {
             return false;
         };
-        state.queue = Some(queue_ops::insert_queued(
+        state.queue = Some(Arc::new(queue_ops::insert_queued(
             queue,
             state.index,
             item,
             next,
             queue_key,
-        ));
+        )));
         state.queue_generation = state.queue_generation.wrapping_add(1).max(1);
         true
     }
 
     pub fn remove_many(&self, positions: &[usize]) {
-        self.remove_many_if_current(self.snapshot().queue_generation, positions);
+        self.remove_many_if_current(self.queue_generation(), positions);
     }
 
     pub fn remove_many_if_current(&self, generation: u64, positions: &[usize]) -> bool {
@@ -396,7 +574,7 @@ impl QueueOwner {
             state.queue_generation = state.queue_generation.wrapping_add(1).max(1);
             state.continuation_generation = state.continuation_generation.wrapping_add(1).max(1);
         }
-        state.queue = Some(queue);
+        state.queue = Some(Arc::new(queue));
         state.index = index;
         changed
     }
@@ -424,13 +602,13 @@ impl QueueOwner {
             return false;
         }
         let next_generation = state.queue_generation.wrapping_add(1).max(1);
-        state.queue = Some(queue_ops::move_queued(
+        state.queue = Some(Arc::new(queue_ops::move_queued(
             queue,
             state.index,
             from,
             to,
             format!("native-move-{next_generation}-{from}"),
-        ));
+        )));
         state.queue_generation = next_generation;
         state.continuation_generation = state.continuation_generation.wrapping_add(1).max(1);
         true
@@ -459,19 +637,22 @@ impl QueueOwner {
             return None;
         }
         let previous = QueueSnapshot {
-            queue: Some(queue.clone()),
+            queue: Some((**queue).clone()),
             index: state.index,
             queue_generation: state.queue_generation,
             playback_generation: state.playback_generation,
             player_generation: state.player_generation,
+            radio_generation: state.radio_generation,
         };
-        let mut updated = queue.clone();
+        let mut updated = (**queue).clone();
         updated.items.truncate(state.index + 1);
         updated.continuation = None;
         updated.dynamic = false;
         updated.shuffled = false;
         updated.context = serde_json::json!({"manual": true});
-        state.queue = Some(updated);
+        state.queue = Some(Arc::new(updated));
+        state.radio_generation = state.radio_generation.wrapping_add(1).max(1);
+        state.pending_radio_skip = None;
         state.queue_generation = state.queue_generation.wrapping_add(1).max(1);
         state.continuation_generation = state.continuation_generation.wrapping_add(1).max(1);
         Some(previous)
@@ -508,7 +689,9 @@ impl QueueOwner {
         {
             return false;
         }
-        state.queue = Some(queue);
+        state.queue = Some(Arc::new(queue));
+        state.radio_generation = state.radio_generation.wrapping_add(1).max(1);
+        state.pending_radio_skip = None;
         state.index = previous.index;
         state.queue_generation = state.queue_generation.wrapping_add(1).max(1);
         state.continuation_generation = state.continuation_generation.wrapping_add(1).max(1);
@@ -516,17 +699,115 @@ impl QueueOwner {
     }
 }
 
+fn remember_current(state: &mut State, next_id: &str) {
+    let Some(current) = state
+        .queue
+        .as_ref()
+        .and_then(|queue| queue.items.get(state.index))
+        .filter(|item| item.id != next_id)
+        .cloned()
+    else {
+        return;
+    };
+    if state.playback_history.len() >= RADIO_HISTORY {
+        state.playback_history.remove(0);
+    }
+    state.playback_history.push(current);
+}
+
+fn previous_locked(state: &mut State) -> Option<PlaybackRequest> {
+    state.queue.as_ref()?;
+    let index = if let Some(track) = state.playback_history.pop() {
+        let found = state.queue.as_ref()?.items.iter().position(|item| {
+            item.id == track.id
+                && if let Some(key) = &track.queue_key {
+                    item.queue_key.as_ref() == Some(key)
+                } else if let Some(key) = provider_occurrence(&track) {
+                    provider_occurrence(item) == Some(key)
+                } else {
+                    item.queue_position == track.queue_position
+                }
+        });
+        if let Some(index) = found {
+            index
+        } else {
+            state
+                .queue
+                .as_mut()
+                .map(Arc::make_mut)?
+                .items
+                .insert(0, track);
+            state.index += 1;
+            state.queue_generation = state.queue_generation.wrapping_add(1).max(1);
+            state.continuation_generation = state.continuation_generation.wrapping_add(1).max(1);
+            0
+        }
+    } else {
+        state.index.checked_sub(1)?
+    };
+    select_locked(state, index, false)
+}
+
+fn select_locked(state: &mut State, index: usize, remember: bool) -> Option<PlaybackRequest> {
+    let queue = state.queue.as_ref()?;
+    if index >= queue.items.len() {
+        return None;
+    }
+    // Finite selection cannot compact or deduplicate the tail.
+    if !queue.dynamic {
+        if remember {
+            let id = queue.items[index].id.clone();
+            remember_current(state, &id);
+        }
+        state.index = index;
+        return Some(begin_play(state, PlayReason::Selection, false, None));
+    }
+    let old_occurrences: Vec<_> = queue
+        .items
+        .iter()
+        .map(|item| (item.id.clone(), item.queue_key.clone()))
+        .collect();
+    if remember {
+        let id = queue.items[index].id.clone();
+        remember_current(state, &id);
+    }
+    state.index = index;
+    let (queue, index) = queue_ops::compact_queue(
+        Arc::unwrap_or_clone(state.queue.take()?),
+        index,
+        RADIO_HISTORY,
+    );
+    state.queue = Some(Arc::new(queue_ops::normalize_radio(queue, index)));
+    state.index = index;
+    let new_occurrences: Vec<_> = state
+        .queue
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .map(|item| (item.id.clone(), item.queue_key.clone()))
+        .collect();
+    if new_occurrences != old_occurrences {
+        state.queue_generation = state.queue_generation.wrapping_add(1).max(1);
+        state.continuation_generation = state.continuation_generation.wrapping_add(1).max(1);
+    }
+    Some(begin_play(state, PlayReason::Selection, false, None))
+}
+
 fn replace_locked(state: &mut State, mut queue: Queue) -> Option<PlaybackRequest> {
     if queue.items.is_empty() {
         return None;
     }
+    state.radio_generation = state.radio_generation.wrapping_add(1).max(1);
+    state.pending_radio_skip = None;
     let index = queue.selected.min(queue.items.len() - 1);
+    remember_current(state, &queue.items[index].id);
     queue.items = queue_ops::positioned(&queue.items, 0);
     queue = queue_ops::normalize_radio(queue, index);
     queue.selected = index;
     state.queue_generation = state.queue_generation.wrapping_add(1).max(1);
     state.continuation_generation = state.continuation_generation.wrapping_add(1).max(1);
-    state.queue = Some(queue);
+    state.queue = Some(Arc::new(queue));
     state.index = index;
     Some(begin_play(state, PlayReason::Selection, false, None))
 }
@@ -566,6 +847,8 @@ fn advance_state(state: &mut State, reason: AdvanceReason, repeat: RepeatMode) -
     let radio_skip = (reason == AdvanceReason::ExplicitSkip)
         .then(|| skip_signal(queue, state.index))
         .flatten();
+    let next_id = queue.items[next].id.clone();
+    remember_current(state, &next_id);
     state.index = next;
     let play_reason = match reason {
         AdvanceReason::ExplicitSkip => PlayReason::ExplicitSkip,
@@ -585,10 +868,41 @@ fn begin_play(
     automatic: bool,
     radio_skip: Option<SkipSignal>,
 ) -> PlaybackRequest {
+    if state.index > RADIO_HISTORY && state.queue.as_ref().is_some_and(|queue| queue.dynamic) {
+        let (queue, index) = queue_ops::compact_queue(
+            Arc::unwrap_or_clone(state.queue.take().expect("queue exists before playback")),
+            state.index,
+            RADIO_HISTORY,
+        );
+        state.queue = Some(Arc::new(queue));
+        state.index = index;
+        state.queue_generation = state.queue_generation.wrapping_add(1).max(1);
+        state.continuation_generation = state.continuation_generation.wrapping_add(1).max(1);
+    }
     state.playback_generation = state.playback_generation.wrapping_add(1).max(1);
     state.player_generation = None;
-    let queue = state.queue.as_mut().expect("queue exists before playback");
+    let queue = state
+        .queue
+        .as_mut()
+        .map(Arc::make_mut)
+        .expect("queue exists before playback");
     queue.selected = state.index;
+    if let Some(signal) = radio_skip {
+        state.pending_radio_skip = Some(signal);
+    }
+    let target = &queue.items[state.index];
+    let radio_skip = if queue.dynamic && !target.manual && target.source.as_deref() != Some("local")
+    {
+        state.pending_radio_skip.take().map(|mut signal| {
+            // Interaction belongs to the skipped occurrence; /next targets the
+            // newly selected provider occurrence, with its original endpoint.
+            signal.endpoint = target.endpoint.clone();
+            signal.context = queue.context.clone();
+            signal
+        })
+    } else {
+        None
+    };
     PlaybackRequest {
         item: queue.items[state.index].clone(),
         index: state.index,
@@ -612,40 +926,66 @@ fn skip_signal(queue: &Queue, index: usize) -> Option<SkipSignal> {
     })
 }
 
+#[derive(Hash, PartialEq, Eq)]
+enum ProviderOccurrence<'a> {
+    Local(&'a str),
+    Entry(&'a str, &'a str),
+    Index(&'a str, Option<&'a str>, u64),
+}
+
+fn provider_occurrence(item: &Item) -> Option<ProviderOccurrence<'_>> {
+    if item.source.as_deref() == Some("local") {
+        return Some(ProviderOccurrence::Local(&item.id));
+    }
+    if let Some(id) = item.set_video_id.as_deref().filter(|id| !id.is_empty()) {
+        return Some(ProviderOccurrence::Entry(&item.id, id));
+    }
+    let endpoint = item
+        .endpoint
+        .get("watchEndpoint")
+        .or_else(|| item.endpoint.get("watchPlaylistEndpoint"))
+        .unwrap_or(&item.endpoint);
+    let index = endpoint.get("index")?;
+    let index = index.as_u64().or_else(|| index.as_str()?.parse().ok())?;
+    (index <= 9_007_199_254_740_991).then_some(ProviderOccurrence::Index(
+        &item.id,
+        endpoint
+            .get("playlistId")
+            .and_then(serde_json::Value::as_str),
+        index,
+    ))
+}
+
 fn append_continuation(queue: &mut Queue, page: &Queue) {
-    let last_server = queue
-        .items
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, item)| !item.manual && item.source.as_deref() != Some("local"));
-    let tail = if let Some((_, last)) = last_server {
-        let overlap = page.items.iter().rposition(|item| item.id == last.id);
-        overlap.map_or_else(
-            || page.items.clone(),
-            |index| page.items[index + 1..].to_vec(),
-        )
+    let additions = if queue.dynamic {
+        // A radio response can place fresh items before an echoed old tail.
+        // Normalize the whole page, never slice by a repeated video ID.
+        let mut blocked = queue.excluded.clone();
+        blocked.extend(queue.items.iter().map(|item| item.id.clone()));
+        queue_ops::radio_recommendations(&page.items, &blocked)
     } else {
-        page.items.clone()
-    };
-    let mut blocked = queue.excluded.clone();
-    blocked.extend(
-        queue
+        // Playlist duplicates are separate occurrences. Only remove an echo
+        // when the provider supplied the same entry ID/index, not just its song.
+        let mut known: std::collections::HashSet<_> = queue
             .items
             .iter()
-            .filter(|item| item.manual || item.source.as_deref() == Some("local"))
-            .map(|item| item.id.clone()),
-    );
-    let additions = if queue.dynamic {
-        blocked.extend(queue.items.iter().map(|item| item.id.clone()));
-        queue_ops::radio_recommendations(&tail, &blocked)
-    } else {
-        tail.into_iter()
-            .filter(|item| !blocked.iter().any(|id| id == &item.id))
+            .filter(|item| !item.manual)
+            .filter_map(provider_occurrence)
+            .collect();
+        page.items
+            .iter()
+            .filter(|item| provider_occurrence(item).is_none_or(|key| known.insert(key)))
+            .cloned()
             .collect()
     };
     let repeated = queue.continuation == page.continuation;
     let additions = if queue.dynamic {
+        let last_server = queue
+            .items
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, item)| !item.manual && item.source.as_deref() != Some("local"));
         let (last_index, last) = last_server.unwrap_or((
             queue.items.len().saturating_sub(1),
             &queue.items[queue.items.len().saturating_sub(1)],
@@ -657,8 +997,9 @@ fn append_continuation(queue: &mut Queue, page: &Queue) {
         let first = queue.items.len() as u64;
         queue_ops::positioned(&additions, first)
     };
-    queue.items.extend(additions.iter().cloned());
-    if repeated && additions.is_empty() {
+    let empty = additions.is_empty();
+    queue.items.extend(additions);
+    if repeated && empty {
         queue.continuation = None;
     } else {
         queue.continuation = page.continuation.clone();
@@ -675,6 +1016,114 @@ fn append_continuation(queue: &mut Queue, page: &Queue) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn radio_refresh_keeps_manual_edits_and_rejects_replaced_station() {
+        let owner = QueueOwner::default();
+        owner.replace(queue(
+            vec![item("a", 0), item("b", 1), item("c", 2)],
+            0,
+            true,
+            false,
+        ));
+        owner.select(1);
+        let request = owner.snapshot();
+        owner.bind_player_generation(request.playback_generation, 42);
+        owner.insert(item("manual", 5), true, "manual-one".into());
+        let before = owner.snapshot();
+        let mut reply = queue(
+            vec![
+                item("b", 1),
+                item("a", 0),
+                item("new", 3),
+                item("new", 4),
+                item("c", 5),
+            ],
+            0,
+            true,
+            false,
+        );
+        reply.update_section = Some("QUEUE_UPDATE_SECTION_QUEUE".into());
+        reply.context = json!({"queueContextParams":"fresh"});
+        assert!(owner.apply_radio_reply(
+            request.radio_generation,
+            request.playback_generation,
+            &reply
+        ));
+        let after = owner.snapshot();
+        assert_eq!(after.player_generation, Some(42));
+        assert_eq!(after.playback_generation, request.playback_generation);
+        assert_eq!(after.radio_generation, request.radio_generation);
+        assert_ne!(after.queue_generation, before.queue_generation);
+        let queue = after.queue.unwrap();
+        assert_eq!(queue.items[after.index].id, "b");
+        assert_eq!(queue.items[after.index + 1].id, "manual");
+        assert_eq!(queue.items.iter().filter(|i| i.id == "new").count(), 1);
+        assert_eq!(queue.context["queueContextParams"], "fresh");
+        owner.replace(super::tests::queue(vec![item("other", 0)], 0, true, false));
+        assert!(!owner.apply_radio_reply(
+            request.radio_generation,
+            request.playback_generation,
+            &reply
+        ));
+        assert_eq!(owner.snapshot().queue.unwrap().items[0].id, "other");
+    }
+
+    #[test]
+    fn obsolete_skip_reply_advances_context_without_replacing_newer_playback() {
+        let owner = QueueOwner::default();
+        owner.replace(queue(
+            vec![item("a", 0), item("b", 1), item("c", 2)],
+            0,
+            true,
+            false,
+        ));
+        owner.select(1);
+        let skipped = owner.snapshot();
+        owner.select(2);
+        let current = owner.snapshot();
+        let mut reply = queue(vec![item("late", 3)], 0, true, false);
+        reply.context = json!({"queueContextParams":"after-older-skip"});
+        assert!(!owner.apply_radio_reply(
+            skipped.radio_generation,
+            skipped.playback_generation,
+            &reply
+        ));
+        let after = owner.snapshot();
+        assert_eq!(after.queue_generation, current.queue_generation);
+        assert_eq!(after.playback_generation, current.playback_generation);
+        let queue = after.queue.unwrap();
+        assert_eq!(queue.items[after.index].id, "c");
+        assert_eq!(queue.context["queueContextParams"], "after-older-skip");
+        assert!(!queue.items.iter().any(|i| i.id == "late"));
+    }
+
+    #[test]
+    fn automatic_skip_waits_through_manual_tracks_until_provider_reentry() {
+        let owner = QueueOwner::default();
+        let mut manual = item("manual", 1);
+        manual.manual = true;
+        owner.replace(queue(
+            vec![item("a", 0), manual, item("b", 2)],
+            0,
+            true,
+            false,
+        ));
+        let QueueAction::Play(manual) = owner.advance(AdvanceReason::ExplicitSkip, RepeatMode::Off)
+        else {
+            panic!("manual playback");
+        };
+        assert!(manual.radio_skip.is_none());
+        let QueueAction::Play(next) = owner.advance(AdvanceReason::NaturalEof, RepeatMode::Off)
+        else {
+            panic!("provider playback");
+        };
+        let signal = next.radio_skip.unwrap();
+        assert_eq!(signal.video_id, "a");
+        assert_eq!(signal.queue_position, 0);
+        assert_eq!(signal.endpoint["watchEndpoint"]["videoId"], "b");
+        assert!(next.automatic);
+    }
 
     fn item(id: &str, position: u64) -> Item {
         Item {
@@ -712,6 +1161,76 @@ mod tests {
             dynamic,
             shuffled: false,
             excluded: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn progress_uses_selected_occurrence_and_invalidates_on_clear() {
+        let owner = QueueOwner::default();
+        owner.replace(queue(vec![item("a", 0), item("a", 1)], 1, false, false));
+        let view = owner.playback_view();
+        assert_eq!(view.item.unwrap().endpoint, item("a", 1).endpoint);
+        assert_eq!(
+            view.playback_generation,
+            owner.snapshot().playback_generation
+        );
+        assert_eq!(view.player_generation, owner.snapshot().player_generation);
+        owner.clear();
+        assert_ne!(view.playback_generation, owner.playback_generation());
+        assert!(owner.playback_view().item.is_none());
+    }
+
+    #[test]
+    fn shared_snapshots_detach_only_on_edit() {
+        let owner = QueueOwner::default();
+        owner.replace(queue(vec![item("a", 0), item("a", 1)], 0, false, false));
+        let before = owner.shared_snapshot();
+        let rows = before.queue.as_ref().unwrap();
+        assert!(Arc::ptr_eq(
+            rows,
+            owner.shared_snapshot().queue.as_ref().unwrap()
+        ));
+        owner.select(1).unwrap();
+        assert_eq!(rows.selected, 0);
+        assert_eq!(owner.shared_snapshot().queue.unwrap().selected, 1);
+        assert!(!owner.matches_snapshot(&before));
+    }
+
+    #[test]
+    #[ignore = "manual queue read benchmark"]
+    fn measure_progress_reads() {
+        use std::{hint::black_box, time::Instant};
+        for count in [1000, 10000, 50000] {
+            let owner = QueueOwner::default();
+            owner.replace(queue(
+                (0..count).map(|i| item("abcdefghijk", i)).collect(),
+                1,
+                false,
+                false,
+            ));
+            let start = Instant::now();
+            for _ in 0..10 {
+                black_box(owner.snapshot());
+            }
+            let full = start.elapsed() / 10;
+            let start = Instant::now();
+            for _ in 0..10000 {
+                black_box(owner.shared_snapshot());
+            }
+            let shared = start.elapsed() / 10000;
+            let start = Instant::now();
+            for i in 0..1000 {
+                black_box(owner.select(i));
+            }
+            let selection = start.elapsed() / 1000;
+            let start = Instant::now();
+            for _ in 0..10000 {
+                black_box(owner.playback_view());
+            }
+            eprintln!(
+                "{count} rows: full {full:?}, shared {shared:?}, select {selection:?}, progress {:?}",
+                start.elapsed() / 10000
+            );
         }
     }
 
@@ -831,6 +1350,10 @@ mod tests {
         assert!(!explicit.automatic);
         assert_eq!(explicit.radio_skip.as_ref().unwrap().video_id, "a");
         assert_eq!(explicit.radio_skip.as_ref().unwrap().queue_position, 8);
+        assert_eq!(
+            explicit.radio_skip.as_ref().unwrap().endpoint["watchEndpoint"]["videoId"],
+            "b"
+        );
 
         let ended = owner.advance(AdvanceReason::NaturalEof, RepeatMode::One);
         let QueueAction::Play(ended) = ended else {
@@ -1064,6 +1587,249 @@ mod tests {
         );
         assert_eq!(queue.context["queueContextParams"], "session");
         assert_eq!(queue.context["rotated"], true);
+    }
+
+    #[test]
+    fn radio_advancement_bounds_played_rows_without_rewriting_provider_positions() {
+        for reason in [AdvanceReason::NaturalEof, AdvanceReason::ExplicitSkip] {
+            let owner = QueueOwner::default();
+            owner.replace(queue(
+                (0..150).map(|i| item(&format!("track-{i}"), i)).collect(),
+                0,
+                true,
+                true,
+            ));
+            let mut local = item("future-local", 0);
+            local.source = Some("local".into());
+            owner.insert(local, false, "manual-future".into());
+            let station = owner.snapshot().radio_generation;
+            for n in 1..120 {
+                let QueueAction::Play(request) = owner.advance(reason, RepeatMode::Off) else {
+                    panic!("next row expected");
+                };
+                let snapshot = owner.snapshot();
+                let queue = snapshot.queue.unwrap();
+                assert_eq!(request.item.id, format!("track-{n}"));
+                assert_eq!(snapshot.index, n.min(RADIO_HISTORY));
+                assert_eq!(queue.items.len(), 151 - n.saturating_sub(RADIO_HISTORY));
+                assert_eq!(queue_ops::queue_position(&request.item, 0), n as u64);
+                assert_eq!(queue_ops::queue_item_id(&request.item), n as u64);
+                assert_eq!(snapshot.radio_generation, station);
+                assert_eq!(queue.context["queueContextParams"], "session");
+                assert_eq!(
+                    queue.items.last().unwrap().queue_key.as_deref(),
+                    Some("manual-future")
+                );
+                if reason == AdvanceReason::ExplicitSkip {
+                    let skip = request.radio_skip.unwrap();
+                    assert_eq!(skip.queue_position, n as u64 - 1);
+                    assert_eq!(skip.endpoint["watchEndpoint"]["index"], n as u64);
+                } else {
+                    assert!(request.radio_skip.is_none());
+                }
+                assert!(owner.state.lock().unwrap().playback_history.len() <= RADIO_HISTORY);
+            }
+            let before = owner.snapshot();
+            let QueueAction::Play(repeat) =
+                owner.advance(AdvanceReason::NaturalEof, RepeatMode::One)
+            else {
+                panic!("repeat expected");
+            };
+            assert_eq!(repeat.item.id, "track-119");
+            assert_eq!(owner.snapshot().queue_generation, before.queue_generation);
+        }
+    }
+
+    #[test]
+    fn previous_follows_visited_selections_across_queues_and_clears_on_reset() {
+        let owner = QueueOwner::default();
+        owner.replace(queue(
+            vec![item("a", 0), item("b", 1), item("c", 2), item("d", 3)],
+            0,
+            false,
+            false,
+        ));
+        assert!(owner.previous().is_none());
+        owner.select(3);
+        assert_eq!(owner.previous().unwrap().item.id, "a");
+        owner.select(2);
+        let prior = owner.snapshot().playback_generation;
+        owner.replace(queue(vec![item("other", 0)], 0, false, false));
+        assert!(owner.previous_if_current(prior).is_none());
+        assert_eq!(owner.previous().unwrap().item.id, "c");
+        assert_eq!(owner.previous().unwrap().item.id, "a");
+        owner.clear();
+        owner.replace(queue(vec![item("new-account", 0)], 0, false, false));
+        assert!(owner.previous().is_none());
+    }
+
+    #[test]
+    fn previous_returns_the_last_finite_item_after_repeat_all_wraps() {
+        let owner = QueueOwner::default();
+        owner.replace(queue(vec![item("a", 0), item("b", 1)], 1, false, false));
+        let QueueAction::Play(next) = owner.advance(AdvanceReason::NaturalEof, RepeatMode::All)
+        else {
+            panic!("wrap expected");
+        };
+        assert_eq!(next.item.id, "a");
+        let previous = owner.previous().unwrap();
+        assert_eq!(previous.item.id, "b");
+        assert_eq!(previous.reason, PlayReason::Selection);
+        assert!(!previous.automatic);
+        assert!(previous.radio_skip.is_none());
+    }
+
+    #[test]
+    fn restoring_a_large_radio_queue_compacts_its_past_without_selecting_another_track() {
+        let owner = QueueOwner::default();
+        let request = owner
+            .replace(queue(
+                (0..120).map(|i| item(&format!("track-{i}"), i)).collect(),
+                90,
+                true,
+                true,
+            ))
+            .unwrap();
+        let snapshot = owner.snapshot();
+        assert_eq!(request.item.id, "track-90");
+        assert_eq!(snapshot.index, RADIO_HISTORY);
+        assert_eq!(snapshot.queue.unwrap().items[0].id, "track-50");
+        assert!(owner.state.lock().unwrap().playback_history.is_empty());
+    }
+
+    #[test]
+    fn radio_continuation_keeps_fresh_items_before_an_echoed_old_tail() {
+        let owner = QueueOwner::default();
+        owner.replace(queue(vec![item("a", 8), item("b", 9)], 0, true, true));
+        let token = owner.queue_continuation().unwrap();
+        assert!(owner.apply_queue_continuation(
+            token,
+            queue(
+                vec![item("c", 10), item("b", 9), item("d", 11), item("d", 11)],
+                0,
+                true,
+                false,
+            )
+        ));
+        assert_eq!(
+            owner
+                .snapshot()
+                .queue
+                .unwrap()
+                .items
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c", "d"]
+        );
+    }
+
+    #[test]
+    fn finite_pages_keep_distinct_occurrences_of_the_same_song_and_manual_repeats() {
+        let owner = QueueOwner::default();
+        let mut first = item("a", 0);
+        first.set_video_id = Some("first-entry".into());
+        owner.replace(queue(vec![first.clone(), item("b", 1)], 0, false, true));
+        assert!(owner.remove_many_if_current(owner.snapshot().queue_generation, &[1]));
+        owner.insert(item("b", 1), false, "manual-repeat".into());
+        let mut repeated = item("a", 0);
+        repeated.set_video_id = Some("second-entry".into());
+        let page = queue(
+            vec![first, item("b", 1), item("a", 2), repeated],
+            0,
+            false,
+            false,
+        );
+        assert!(owner.apply_queue_continuation(owner.queue_continuation().unwrap(), page));
+        let queue = owner.snapshot().queue.unwrap();
+        assert_eq!(
+            queue
+                .items
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "b", "a", "a"]
+        );
+        assert!(queue.items[1].manual);
+        assert_eq!(queue.items[4].set_video_id.as_deref(), Some("second-entry"));
+    }
+
+    #[test]
+    fn explicit_radio_page_preserves_playback_manual_repeats_and_context() {
+        let owner = QueueOwner::default();
+        owner.replace(queue(vec![item("a", 0), item("b", 1)], 0, true, true));
+        assert!(owner.insert(item("a", 0), false, "manual-repeat".into()));
+        let before = owner.snapshot();
+        owner.bind_player_generation(before.playback_generation, 77);
+        assert!(owner.shuffle_continuation().is_none());
+        let token = owner.queue_continuation().unwrap();
+        let mut page = queue(
+            vec![item("b", 1), item("c", 2), item("c", 3), item("a", 4)],
+            0,
+            true,
+            false,
+        );
+        page.context["rotated"] = json!("next-context");
+        assert!(owner.apply_queue_continuation(token.clone(), page.clone()));
+        assert!(!owner.apply_queue_continuation(token, page));
+        let after = owner.snapshot();
+        assert_eq!(after.index, before.index);
+        assert_eq!(after.playback_generation, before.playback_generation);
+        assert_eq!(after.player_generation, Some(77));
+        assert_ne!(after.queue_generation, before.queue_generation);
+        let queue = after.queue.unwrap();
+        assert_eq!(
+            queue
+                .items
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "a", "c"]
+        );
+        assert!(queue.items[2].manual);
+        assert_eq!(queue.context["rotated"], "next-context");
+        assert_eq!(queue.context["queueContextParams"], "session");
+    }
+
+    #[test]
+    fn explicit_radio_page_rejects_late_replies_after_edits_and_selection() {
+        let owner = QueueOwner::default();
+        owner.replace(queue(vec![item("a", 0), item("b", 1)], 0, true, true));
+        let token = owner.queue_continuation().unwrap();
+        owner.insert(item("manual", 0), true, "manual-next".into());
+        assert!(!owner.apply_queue_continuation(token, queue(vec![item("c", 2)], 0, true, false)));
+        let token = owner.queue_continuation().unwrap();
+        owner.select(1);
+        assert!(!owner.apply_queue_continuation(token, queue(vec![item("c", 2)], 0, true, false)));
+    }
+
+    #[test]
+    fn eof_waiting_for_more_advances_once_from_the_new_tail() {
+        let owner = QueueOwner::default();
+        let playing = owner
+            .replace(queue(vec![item("a", 0)], 0, true, true))
+            .unwrap();
+        owner.bind_player_generation(playing.generation, 7);
+        let QueueAction::LoadContinuation(eof) = owner.advance_from_player(7, RepeatMode::Off)
+        else {
+            panic!("EOF should wait for the existing continuation");
+        };
+        let manual = owner.queue_continuation().unwrap();
+        let page = queue(vec![item("a", 0), item("b", 1)], 0, true, false);
+        assert!(owner.apply_queue_continuation(manual, page.clone()));
+        assert!(!owner.apply_continuation(eof.clone(), page));
+        let QueueAction::Play(next) =
+            owner.advance_if_current(eof.playback_generation, eof.reason, eof.repeat)
+        else {
+            panic!("EOF should use the already appended page");
+        };
+        assert_eq!(next.item.id, "b");
+        assert_eq!(next.reason, PlayReason::NaturalEof);
+        assert!(next.radio_skip.is_none());
+        assert!(matches!(
+            owner.advance_if_current(eof.playback_generation, eof.reason, eof.repeat),
+            QueueAction::Finished
+        ));
     }
 
     #[test]

@@ -7,11 +7,13 @@ publish = false
 
 [features]
 default = []
-native-mpv = ["dep:neisora-mpv-engine"]
+native-mpv = ["dep:neisora-mpv-engine", "dep:getrandom"]
 native-extractor = ["dep:neisora-youtube-challenge", "neisora-core/native-extractor"]
 native-only-extractor = ["native-extractor"]
+linux-mpris = ["dep:dbus", "dep:dbus-crossroads"]
 
 [dependencies]
+getrandom = { version = "0.3", optional = true }
 base64 = "0.22"
 libc = "0.2"
 neisora-core = { path = "../app-core" }
@@ -32,3 +34,7 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus = { version = "=0.9.12", optional = true }
+dbus-crossroads = { version = "=0.5.3", optional = true }

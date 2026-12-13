@@ -230,6 +230,22 @@ fn parse_format(value: &Value) -> Option<AudioFormat> {
 }
 
 pub fn audio_formats(player: &Value) -> Result<Vec<AudioFormat>, &'static str> {
+    let status = player["playabilityStatus"]["status"].as_str();
+    if status == Some("LOGIN_REQUIRED") {
+        // Classify provider text in memory. Never propagate arbitrary provider
+        // reasons, account details or response bodies into errors/logs.
+        let reason = player["playabilityStatus"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_lowercase();
+        return Err(
+            if reason.contains("not a bot") || reason.contains("confirm") {
+                "YouTube требует подтверждения сессии"
+            } else {
+                "YouTube требует входа для этой записи"
+            },
+        );
+    }
     if player["playabilityStatus"]["status"]
         .as_str()
         .is_some_and(|status| status != "OK")
@@ -323,8 +339,27 @@ mod tests {
         let player = json!({"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"private title and data"}});
         assert_eq!(
             audio_formats(&player),
+            Err("YouTube требует входа для этой записи")
+        );
+    }
+
+    #[test]
+    fn verification_required_is_distinct_from_unavailable_content_and_never_echoes_reason() {
+        let bot = json!({"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you’re not a bot; secret-fixture-only"}});
+        assert_eq!(
+            audio_formats(&bot),
+            Err("YouTube требует подтверждения сессии")
+        );
+        let unavailable =
+            json!({"playabilityStatus":{"status":"UNPLAYABLE","reason":"secret-fixture-only"}});
+        assert_eq!(
+            audio_formats(&unavailable),
             Err("YouTube не разрешил воспроизведение этого трека")
         );
+        assert!(!audio_formats(&bot).unwrap_err().contains("secret-fixture"));
+        assert!(!audio_formats(&unavailable)
+            .unwrap_err()
+            .contains("secret-fixture"));
     }
 
     #[test]

@@ -21,10 +21,10 @@ use windows_sys::Win32::{
 pub fn wide(path: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     path.as_ref().encode_wide().chain(Some(0)).collect()
 }
-pub fn private_directory(path: &Path) -> io::Result<()> {
+fn process_sid(process: std::os::windows::io::RawHandle) -> io::Result<String> {
     unsafe {
         let mut token = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
             return Err(io::Error::last_os_error());
         }
         let token = OwnedHandle::from_raw_handle(token);
@@ -59,6 +59,33 @@ pub fn private_directory(path: &Path) -> io::Result<()> {
         }
         let sid_text = String::from_utf16_lossy(std::slice::from_raw_parts(sid, n));
         LocalFree(sid.cast());
+        Ok(sid_text)
+    }
+}
+
+/// Check the identity of a local IPC server before sending track metadata.
+pub fn same_user_pipe(pipe: &impl AsRawHandle) -> io::Result<bool> {
+    use windows_sys::Win32::System::{
+        Pipes::GetNamedPipeServerProcessId,
+        Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    unsafe {
+        let mut pid = 0;
+        if GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let process = OwnedHandle::from_raw_handle(process);
+        Ok(process_sid(process.as_raw_handle())? == process_sid(GetCurrentProcess())?)
+    }
+}
+
+pub fn private_directory(path: &Path) -> io::Result<()> {
+    unsafe {
+        let sid_text = process_sid(GetCurrentProcess())?;
         let sddl = wide(format!("D:P(A;OICI;FA;;;{sid_text})(A;OICI;FA;;;SY)"));
         let mut descriptor = std::ptr::null_mut();
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(

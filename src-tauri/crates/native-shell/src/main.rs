@@ -55,6 +55,7 @@ fn native_track(item: &Item, row_key: String) -> Track {
     let local_playable = item.source.as_deref() == Some("local") && item.available != Some(false);
     Track {
         id: SharedString::from(row_key),
+        media_id: item.id.clone().into(),
         title: SharedString::from(item.title.clone()),
         artist: SharedString::from(item.subtitle.clone()),
         album: SharedString::from(item.album.clone().unwrap_or_default()),
@@ -71,8 +72,7 @@ fn native_track(item: &Item, row_key: String) -> Track {
         section_subtitle: "".into(),
         section_index: -1,
         section_card: false,
-        card_row_start: false,
-        card_row_hidden: false,
+        section_size: 0,
         section_last: false,
         page_header: false,
         source_badge: false,
@@ -344,6 +344,7 @@ fn queue_track(item: &Item, key: String, selected: bool) -> Track {
             .and_then(|(_, index)| i32::try_from(index).ok())
             .unwrap_or(-1),
         id: key.into(),
+        media_id: item.id.clone().into(),
         title: item.title.clone().into(),
         artist: item.subtitle.clone().into(),
         album: item.album.clone().unwrap_or_default().into(),
@@ -358,8 +359,7 @@ fn queue_track(item: &Item, key: String, selected: bool) -> Track {
         section_subtitle: "".into(),
         section_index: -1,
         section_card: false,
-        card_row_start: false,
-        card_row_hidden: false,
+        section_size: 0,
         section_last: false,
         page_header: false,
         source_badge: false,
@@ -393,6 +393,7 @@ fn refresh_queue_view(
     let generation = snapshot.queue_generation;
     let queue_dynamic = snapshot.queue.as_ref().is_some_and(|queue| queue.dynamic);
     let queue_shuffled = snapshot.queue.as_ref().is_some_and(|queue| queue.shuffled);
+    let queue_title = snapshot.queue.as_ref().map(|queue| queue.title.clone()).unwrap_or_default();
     let queue_has_following = snapshot.queue.as_ref().is_some_and(|queue| {
         snapshot.index + 1 < queue.items.len() || queue.continuation.is_some()
     });
@@ -420,6 +421,7 @@ fn refresh_queue_view(
         if let Some(window) = weak.upgrade() {
             window.set_sleep_timer_has_track(has_current_track);
             window.set_queue_dynamic(queue_dynamic);
+            window.set_queue_title(queue_title.into());
             window.set_queue_current_index(snapshot.index as i32);
             window.set_queue_shuffled(queue_shuffled);
             window.set_queue_has_following(queue_has_following);
@@ -499,7 +501,7 @@ fn local_library_queue(mut items: Vec<Item>, selected: usize, request: u64) -> Q
     }
     Queue {
         update_section: None,
-        title: "Локальная медиатека".into(),
+        title: "На устройстве".into(),
         items,
         continuation: None,
         context: json!({"localLibrary":true}),
@@ -507,6 +509,64 @@ fn local_library_queue(mut items: Vec<Item>, selected: usize, request: u64) -> Q
         dynamic: false,
         shuffled: false,
         excluded: Vec::new(),
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum NavigationTarget {
+    Page(String),
+    Search(String),
+    Library(String),
+}
+
+impl NavigationTarget {
+    fn open(self, window: &MainWindow) {
+        match self {
+            Self::Page(page) => {
+                window.set_active_page(page.clone().into());
+                window.invoke_navigate(page.into());
+            }
+            Self::Search(query) => {
+                window.set_search_query(query.clone().into());
+                window.invoke_search_requested(query.into());
+            }
+            Self::Library(category) => window.invoke_library_category_requested(category.into()),
+        }
+    }
+}
+
+struct NavigationHistory {
+    entries: Vec<NavigationTarget>,
+    cursor: usize,
+}
+
+impl NavigationHistory {
+    fn new() -> Self {
+        Self { entries: vec![NavigationTarget::Page("Главная".into())], cursor: 0 }
+    }
+
+    fn record(&mut self, target: NavigationTarget, window: &MainWindow) {
+        if self.entries[self.cursor] != target {
+            self.entries.truncate(self.cursor + 1);
+            self.entries.push(target);
+            if self.entries.len() > 100 {
+                self.entries.remove(0);
+            }
+            self.cursor = self.entries.len() - 1;
+        }
+        self.update_buttons(window);
+    }
+
+    fn step(&mut self, direction: isize) -> Option<NavigationTarget> {
+        let next = self.cursor.checked_add_signed(direction)?;
+        let entry = self.entries.get(next)?.clone();
+        self.cursor = next;
+        Some(entry)
+    }
+
+    fn update_buttons(&self, window: &MainWindow) {
+        window.set_can_go_back(self.cursor > 0 || window.get_active_page() == "Подборка");
+        window.set_can_go_forward(self.cursor + 1 < self.entries.len());
     }
 }
 
@@ -539,6 +599,7 @@ fn show_feed(
             return;
         };
         window.set_catalog_loading(false);
+        window.set_catalog_error(result.is_err() && !append);
         match result {
             Ok(feed) => {
                 let mut state = state
@@ -618,8 +679,9 @@ fn show_feed(
                         track.section_index = i32::try_from(offset.saturating_add(section_number))
                             .unwrap_or(i32::MAX);
                         track.section_card = card_section;
-                        track.card_row_start = card_section && section_index % 6 == 0;
-                        track.card_row_hidden = card_section && section_index % 6 != 0;
+                        if card_section && section_index == 0 {
+                            track.section_size = section_len as i32;
+                        }
                         track.section_last = section_index + 1 == section_len;
                         rows.push((track.id.to_string(), item, track));
                     }
@@ -657,6 +719,7 @@ fn show_feed(
                 if let Some(item) = featured {
                     let mut hero = native_track(&item, format!("{request}:featured"));
                     hero.featured = true;
+                    hero.source_badge = feed_authenticated;
                     hero.section_title = "ДЛЯ ТЕБЯ".into();
                     tracks.push(hero);
                     catalog
@@ -713,7 +776,7 @@ struct QueueUndo {
 struct BrowseSnapshot {
     account: u64,
     page: String,
-    items: Vec<Item>,
+    rows: Vec<(Track, Option<Item>)>,
     library: LibraryFeedState,
     feed: CatalogFeedState,
     title: String,
@@ -859,7 +922,12 @@ fn show_library_feed(
                     .collect::<Vec<_>>();
                 let tracks = rows
                     .iter()
-                    .map(|(key, item)| native_track(item, key.clone()))
+                    .enumerate()
+                    .map(|(index, (key, item))| {
+                        let mut track = native_track(item, key.clone());
+                        track.row_number = (offset + index + 1) as i32;
+                        track
+                    })
                     .collect::<Vec<_>>();
                 let count = tracks.len();
                 let loaded = offset + count;
@@ -973,8 +1041,7 @@ fn native_track_artwork_range(
     scroll_y: f32,
     viewport_height: f32,
     tracks: &[Track],
-    narrow: bool,
-    wide: bool,
+    height_for_row: impl Fn(Track) -> f32,
 ) -> std::ops::Range<usize> {
     let scroll_start = scroll_y.max(0.0);
     let visible_end = scroll_start + viewport_height.max(0.0);
@@ -983,34 +1050,15 @@ fn native_track_artwork_range(
     let mut last = 0;
 
     for (index, track) in tracks.iter().enumerate() {
-        let height = if track.page_header {
-            if narrow { 78.0 } else { 86.0 }
-        } else if track.featured {
-            if narrow { 256.0 } else if wide { 356.0 } else { 316.0 }
-        } else if track.card_row_hidden && !narrow {
-            if track.section_last { 34.0 } else { 0.0 }
-        } else if track.section_card && !narrow {
-            (if track.section_title.is_empty() {
-                236.0
-            } else {
-                291.0
-            }) + if track.section_last { 34.0 } else { 0.0 }
-        } else if track.section_title.is_empty() {
-            58.0 + if track.section_last { 34.0 } else { 0.0 }
-        } else {
-            94.0 + if track.section_last { 34.0 } else { 0.0 }
-        };
+        let height = height_for_row(track.clone());
         let row_end = document_y + height;
         if height > 0.0 && row_end >= scroll_start - 220.0 && document_y <= visible_end + 220.0 {
             first = first.min(index);
             last = last.max(index);
-            if track.card_row_start && !narrow {
-                for card in index + 1..(index + 6).min(tracks.len()) {
-                    if tracks[card].section_index == track.section_index {
-                        last = last.max(card);
-                    } else {
-                        break;
-                    }
+            last = last.max(index + (track.section_size as usize).min(9).saturating_sub(1));
+            if let Some(next) = tracks.get(index + 1) {
+                if track.row_number > 0 && next.row_number == track.row_number + 1 {
+                    last = last.max(index + 1);
                 }
             }
         }
@@ -1048,6 +1096,8 @@ fn request_visible_local_artwork(
     }
     let filter = if is_queue {
         window.get_queue_filter().to_string()
+    } else if page == "История" {
+        window.get_history_query().to_string()
     } else {
         String::new()
     };
@@ -1097,17 +1147,20 @@ fn request_visible_local_artwork(
     if row_count == 0 {
         return;
     }
-    let window_size = window.window().size();
-    let scale = window.window().scale_factor();
-    let is_narrow = window_size.width as f32 / scale < 760.0;
-    let is_wide = window_size.width as f32 / scale >= 1600.0;
     let scroll_y = if queue_overlay { -window.get_queue_scroll_y() } else { -window.get_tracks_scroll_y() };
-    let viewport_height = if queue_overlay {
-        (window_size.height as f32 / scale - 182.0).max(0.0)
-    } else {
-        window_size.height as f32 / scale
-    };
-    let visible_range = native_track_artwork_range(scroll_y, viewport_height, &row_tracks, is_narrow, is_wide);
+    let viewport_height = if queue_overlay { window.get_queue_visible_height() } else { window.get_tracks_visible_height() };
+    let visible_range = native_track_artwork_range(scroll_y, viewport_height, &row_tracks, |track| {
+        if is_queue { 58.0 } else { window.invoke_track_row_height(track) }
+    });
+    let shelf_start = window.get_artwork_shelf_start();
+    let shelf_offset = window.get_artwork_shelf_offset().max(0) as usize;
+    let shelf_range = (!is_queue && shelf_start >= 0 && visible_range.contains(&(shelf_start as usize)))
+        .then(|| {
+            let start = shelf_start as usize;
+            let count = row_tracks[start].section_size as usize;
+            start + shelf_offset.min(count)..start + (shelf_offset + 9).min(count)
+        })
+        .unwrap_or_default();
     let mut evicted = HashSet::new();
     let current_covers = if is_queue { window.get_queue_covers() } else { window.get_local_covers() };
     let mut covers = (0..current_covers.row_count())
@@ -1160,7 +1213,7 @@ fn request_visible_local_artwork(
             state.done.clear();
         }
         state.done.retain(|key| !evicted.contains(key));
-        for index in visible_range.clone() {
+        for index in shelf_range.clone().chain(visible_range.clone()) {
             let Some(track) = rows.row_data(index) else {
                 continue;
             };
@@ -1249,6 +1302,7 @@ fn request_visible_local_artwork(
                         if (is_queue && !queue_is_visible)
                             || (!is_queue && !feed_is_visible)
                             || (is_queue && window.get_queue_filter().as_str() != filter)
+                            || (!is_queue && active_page == "История" && window.get_history_query().as_str() != filter)
                         {
                             return;
                         }
@@ -1365,7 +1419,12 @@ fn show_local_page(page_request: LocalPageRequest) {
             .collect();
         let page_tracks: Vec<_> = page_items
             .iter()
-            .map(|(key, item)| native_track(item, key.clone()))
+            .enumerate()
+            .map(|(index, (key, item))| {
+                let mut track = native_track(item, key.clone());
+                track.row_number = (offset + index + 1) as i32;
+                track
+            })
             .collect();
         let page_count = page_tracks.len();
         let status = if scanning {
@@ -1508,7 +1567,12 @@ fn show_history_page(page_request: HistoryPageRequest) {
             .collect::<Vec<_>>();
         let tracks = rows
             .iter()
-            .map(|(key, item)| native_track(item, key.clone()))
+            .enumerate()
+            .map(|(index, (key, item))| {
+                let mut track = native_track(item, key.clone());
+                track.row_number = (index + 1) as i32;
+                track
+            })
             .collect::<Vec<_>>();
         let has_entries = !tracks.is_empty();
         let count = tracks.len();
@@ -1529,8 +1593,8 @@ fn show_history_page(page_request: HistoryPageRequest) {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = rows.into_iter().collect();
             window.set_history_has_entries(has_entries);
             window.set_history_confirm_clear(false);
-            window.set_tracks(ModelRc::new(VecModel::from(tracks)));
-            window.invoke_local_artwork_visible_range_requested();
+            window.set_history_tracks(ModelRc::new(VecModel::from(tracks)));
+            window.invoke_filter_history_requested(window.get_history_query());
             window.set_feed_status(if count == 0 {
                 "Здесь появятся треки после пяти секунд воспроизведения.".into()
             } else {
@@ -1583,6 +1647,7 @@ fn duration_seconds(value: &str) -> f64 {
         .unwrap_or_default()
 }
 
+#[derive(Clone)]
 struct LyricsRequest {
     weak: slint::Weak<MainWindow>,
     latest: Arc<AtomicU64>,
@@ -1683,7 +1748,7 @@ impl LyricsVersionActions {
                 return;
             }
             if let Some(window) = weak.upgrade() {
-                if window.get_active_page() == "Текст" {
+                if window.get_lyrics_view_open() {
                     window.set_lyric_version_loading(true);
                     window.set_lyric_version_status("Ищем версии текста…".into());
                     window.set_lyric_versions(ModelRc::new(VecModel::from(
@@ -1823,7 +1888,7 @@ impl LyricsVersionActions {
                 return;
             }
             if let Some(window) = weak.upgrade() {
-                if window.get_active_page() == "Текст" {
+                if window.get_lyrics_view_open() {
                     window.set_lyric_version_busy(true);
                     window.set_lyric_version_status("Загружаем предпросмотр…".into());
                     window.set_lyric_version_preview_id("".into());
@@ -1952,7 +2017,7 @@ impl LyricsVersionActions {
                 return;
             }
             if let Some(window) = weak.upgrade() {
-                if window.get_active_page() == "Текст" {
+                if window.get_lyrics_view_open() {
                     window.set_lyric_version_busy(true);
                     window.set_lyric_version_status("Сохраняем выбор…".into());
                 }
@@ -2116,7 +2181,7 @@ fn request_current_lyrics(request: LyricsRequest, force: bool) {
         let _ = slint::invoke_from_event_loop(move || {
             if latest_request.load(Ordering::Acquire) == latest && active.load(Ordering::Acquire) {
                 if let Some(window) = weak.upgrade() {
-                    if window.get_active_page() == "Текст" {
+                    if window.get_lyrics_view_open() {
                         window
                             .set_lyric_lines(ModelRc::new(VecModel::from(Vec::<LyricLine>::new())));
                         window.set_lyric_plain("".into());
@@ -2165,7 +2230,7 @@ fn request_current_lyrics(request: LyricsRequest, force: bool) {
     let _ = slint::invoke_from_event_loop(move || {
         if latest_request.load(Ordering::Acquire) == request_id && active.load(Ordering::Acquire) {
             if let Some(window) = weak.upgrade() {
-                if window.get_active_page() == "Текст" {
+                if window.get_lyrics_view_open() {
                     window.set_lyric_lines(ModelRc::new(VecModel::from(Vec::<LyricLine>::new())));
                     window.set_lyric_plain("".into());
                     window.set_lyric_source("".into());
@@ -2259,7 +2324,7 @@ fn request_current_lyrics(request: LyricsRequest, force: bool) {
                         && player.generation() == generation
                     {
                         if let Some(window) = weak.upgrade() {
-                            if window.get_active_page() == "Текст" {
+                            if window.get_lyrics_view_open() {
                                 window.set_lyric_loading(false);
                                 window.set_lyric_status(
                                     "Не удалось загрузить текст. Попробуй обновить.".into(),
@@ -2302,7 +2367,7 @@ fn request_current_lyrics(request: LyricsRequest, force: bool) {
                 && player.generation() == generation
             {
                 if let Some(window) = weak.upgrade() {
-                    if window.get_active_page() == "Текст" {
+                    if window.get_lyrics_view_open() {
                         window.set_lyric_offset(offset as f32);
                         window.set_lyric_version_selected_id(selected_version.into());
                         apply_lyrics(&window, &lyrics, position - offset);
@@ -2688,10 +2753,26 @@ fn show_now_playing(weak: slint::Weak<MainWindow>, item: &Item, status: &'static
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(window) = weak.upgrade() {
             window.set_current_title(title.into());
+            window.set_current_artist_short(artist.split('•').next().unwrap_or_default().trim().into());
             window.set_current_artist(artist.into());
             window.set_feed_status(status.into());
         }
     });
+}
+
+async fn load_player_artwork(
+    item: &Item,
+    local: &Arc<LocalMusic>,
+    remote: &neisora_core::artwork::Artwork,
+) -> Option<PathBuf> {
+    if item.source.as_deref() == Some("local") {
+        local.artwork(item.id.clone(), true).await.ok().flatten()?;
+        local.cached_artwork_path(&item.id, true)
+    } else if item.image.is_empty() {
+        None
+    } else {
+        remote.load(&item.image).await.ok()
+    }
 }
 
 fn request_is_current(latest: &Option<(Arc<AtomicU64>, u64)>) -> bool {
@@ -3432,6 +3513,7 @@ mod native_prefetch_tests {
             queue: Some(queue),
             index: 0,
             queue_generation: 3,
+            radio_generation: 0,
             playback_generation: 4,
             player_generation: None,
         };
@@ -3677,6 +3759,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .select()?;
     let window = MainWindow::new()?;
+    {
+        use slint::winit_030::{
+            winit::{
+                event::{ElementState, WindowEvent},
+                keyboard::{Key, NamedKey},
+            },
+            EventResult, WinitWindowAccessor,
+        };
+        let weak = window.as_weak();
+        window.window().on_winit_window_event(move |_, event| {
+            // A transient surface can outlive the control that opened it.
+            // Handle Escape even when focus is between the two surfaces.
+            if let WindowEvent::KeyboardInput { event, .. } = event {
+                if event.state == ElementState::Pressed
+                    && event.logical_key == Key::Named(NamedKey::Escape)
+                    && weak.upgrade().is_some_and(|ui| ui.invoke_dismiss_active_surface())
+                {
+                    return EventResult::PreventDefault;
+                }
+            }
+            EventResult::Propagate
+        });
+    }
     window.on_format_playback_time(|seconds| {
         let seconds = if seconds.is_finite() {
             seconds.clamp(0.0, 604_800.0) as u64
@@ -3846,9 +3951,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match link {
                 Ok(link) => {
                     ui.set_share_url(link.into());
-                    ui.set_share_status(
-                        "Ссылка на YouTube Music. Доступ зависит от настроек трека.".into(),
-                    );
+                    ui.set_share_title(ui.get_current_title());
+                    ui.set_share_status("".into());
                     ui.set_share_dialog_open(true);
                 }
                 Err(error) => set_status(weak.clone(), error),
@@ -3927,7 +4031,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = weak.clone();
         move || {
             if let Some(ui) = weak.upgrade() {
-                ui.set_share_dialog_open(false);
+                if !ui.get_share_busy() {
+                    ui.set_share_dialog_open(false);
+                }
             }
         }
     });
@@ -4423,8 +4529,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         move |id| actions.select(id.to_string())
     });
     let category_library_context = library_context.clone();
+    let navigation = std::rc::Rc::new(std::cell::RefCell::new(NavigationHistory::new()));
     window.on_library_category_requested({
         let weak = weak.clone();
+        let navigation = navigation.clone();
+        let history_active = history_page_active.clone();
         let latest = latest_request.clone();
         let catalog = catalog.clone();
         let state = library_feed_state.clone();
@@ -4448,7 +4557,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ui.set_active_page("Медиатека".into());
                 ui.set_library_category(category.clone().into());
                 ui.set_library_has_more(false);
-                ui.set_library_loading(category != "local");
+                navigation.borrow_mut().record(NavigationTarget::Library(category.clone()), &ui);
+                ui.set_library_loading(true);
+                history_active.store(false, Ordering::Release);
                 ui.set_tracks(ModelRc::new(VecModel::from(Vec::<Track>::new())));
                 ui.set_feed_status(if category == "local" {
                     "Загружаем локальную коллекцию…".into()
@@ -4465,7 +4576,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = LocalFilters::default();
                 if let Some(ui) = weak.upgrade() {
-                    ui.set_search_query("".into());
+                    ui.set_local_query("".into());
                     ui.set_library_artist("Все исполнители".into());
                     ui.set_library_album("Все альбомы".into());
                 }
@@ -4530,16 +4641,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             };
             if let Some(ui) = weak.upgrade() {
-                let items = (0..ui.get_tracks().row_count())
-                    .filter_map(|index| ui.get_tracks().row_data(index))
-                    .filter_map(|track| {
-                        catalog
-                            .read()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .get(track.id.as_str())
-                            .cloned()
-                    })
-                    .collect();
+                let rows = {
+                    let catalog = catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    ui.get_tracks()
+                        .iter()
+                        .map(|track| {
+                            let item = catalog.get(track.id.as_str()).cloned();
+                            (track, item)
+                        })
+                        .collect()
+                };
                 let mut history = history
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4550,7 +4661,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 history.push(BrowseSnapshot {
                     account: api.session_generation(),
                     page: ui.get_active_page().to_string(),
-                    items,
+                    rows,
                     library: state
                         .read()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4579,6 +4690,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             network_loading.store(true, Ordering::Release);
             if let Some(ui) = weak.upgrade() {
                 ui.set_active_page("Подборка".into());
+                ui.set_can_go_back(true);
                 ui.set_collection_title(item.title.clone().into());
                 ui.set_collection_save_available(false);
                 ui.set_collection_save_busy(false);
@@ -4610,6 +4722,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     window.on_back_from_collection({
         let history = browse_history.clone();
+        let navigation = navigation.clone();
         let weak = weak.clone();
         let api = api.clone();
         let latest = latest_request.clone();
@@ -4640,27 +4753,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let feed_more = previous.feed.continuation.is_some();
             let category = previous.library.category.clone();
             previous.feed.request = request;
-            let rows = previous
-                .items
+            let mut items = HashMap::new();
+            let tracks = previous
+                .rows
                 .into_iter()
                 .enumerate()
-                .map(|(index, item)| {
-                    let key = if matches!(previous.page.as_str(), "Подборка" | "Медиатека")
-                    {
+                .map(|(index, (mut track, item))| {
+                    let key = if matches!(previous.page.as_str(), "Подборка" | "Медиатека") {
                         format!("library-{request}:{index}")
                     } else {
                         format!("{request}:{index}")
                     };
-                    (key, item)
+                    if let Some(item) = item {
+                        items.insert(key.clone(), item);
+                    }
+                    track.id = key.into();
+                    track
                 })
                 .collect::<Vec<_>>();
-            let tracks = rows
-                .iter()
-                .map(|(key, item)| native_track(item, key.clone()))
-                .collect::<Vec<_>>();
-            *catalog
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = rows.into_iter().collect();
+            *catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner) = items;
             *library
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = previous.library;
@@ -4669,6 +4780,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = previous.feed;
             loading.store(false, Ordering::Release);
             ui.set_active_page(previous.page.into());
+            navigation.borrow().update_buttons(&ui);
             ui.set_collection_title(previous.title.into());
             ui.set_feed_status(previous.status.into());
             ui.set_search_query(previous.query.into());
@@ -5379,7 +5491,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(queue) = snapshot.queue {
             if let Some(track) = queue.items.get(snapshot.index) {
                 window.set_current_title(track.title.clone().into());
+                window.set_current_artist_short(track.subtitle.split('•').next().unwrap_or_default().trim().into());
                 window.set_current_artist(track.subtitle.clone().into());
+                window.set_current_track_id(track.id.clone().into());
+                window.set_current_track_shareable(track.source.as_deref() != Some("local"));
+                let track = track.clone();
+                let owner = queue_owner.clone();
+                let local = local_music.clone();
+                let remote = remote_artwork.clone();
+                let weak = weak.clone();
+                runtime.spawn(async move {
+                    let path = load_player_artwork(&track, &local, &remote).await;
+                    if let Some(path) = path {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if owner.snapshot().playback_generation != snapshot.playback_generation {
+                                return;
+                            }
+                            if let Some(ui) = weak.upgrade() {
+                                if ui.get_current_track_id().as_str() == track.id {
+                                    if let Ok(image) = slint::Image::load_from_path(&path) {
+                                        ui.set_current_cover(image);
+                                        ui.set_current_cover_available(true);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
                 window.set_position(saved.position as f32);
                 window.set_duration(saved.duration as f32);
                 window.set_feed_status(if saved.partial {
@@ -5806,6 +5944,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 set_sleep_timer_status(weak.clone(), "Некорректная настройка таймера сна.");
                 return;
             };
+            if let Some(ui) = weak.upgrade() {
+                ui.set_sleep_dialog_busy(true);
+            }
             let weak = weak.clone();
             let sleep_timer = sleep_timer.clone();
             let requests = requests.clone();
@@ -5813,17 +5954,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match sleep_timer.set(request).await {
                     Ok(snapshot) if requests.load(Ordering::Acquire) == request_id => {
                         let _ = slint::invoke_from_event_loop(move || {
+                            if requests.load(Ordering::Acquire) != request_id {
+                                return;
+                            }
                             if let Some(window) = weak.upgrade() {
+                                window.set_sleep_dialog_busy(false);
+                                window.set_sleep_dialog_open(false);
                                 apply_sleep_timer(&window, &snapshot);
                             }
                         });
                     }
                     Err(_) if requests.load(Ordering::Acquire) == request_id => {
-                        set_sleep_timer_status(weak, "Не удалось включить таймер сна.");
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if requests.load(Ordering::Acquire) == request_id {
+                                if let Some(ui) = weak.upgrade() {
+                                    ui.set_sleep_dialog_busy(false);
+                                    ui.set_sleep_timer_status("Не удалось включить таймер сна.".into());
+                                }
+                            }
+                        });
                     }
                     _ => {}
                 }
             });
+        }
+    });
+    window.on_filter_history_requested({
+        let weak = weak.clone();
+        move |query| {
+            let Some(ui) = weak.upgrade().filter(|ui| ui.get_active_page() == "История") else {
+                return;
+            };
+            let query = query.trim().to_lowercase();
+            let tracks = ui
+                .get_history_tracks()
+                .iter()
+                .filter(|track| {
+                    query.is_empty()
+                        || format!("{} {}", track.title, track.artist).to_lowercase().contains(&query)
+                })
+                .collect::<Vec<_>>();
+            ui.set_tracks_scroll_y(0.0);
+            ui.set_local_covers(ModelRc::default());
+            ui.set_tracks(ModelRc::new(VecModel::from(tracks)));
+            ui.invoke_local_artwork_visible_range_requested();
         }
     });
     let clear_history_service = history.clone();
@@ -5874,50 +6048,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let home_requests = latest_request.clone();
     let home_catalog = catalog.clone();
     let home_library_context = library_context.clone();
-    let page_history = Arc::new(Mutex::new(vec!["Главная".to_string()]));
-    let page_history_cursor = Arc::new(AtomicUsize::new(0));
     window.on_navigation_back_requested({
         let weak = weak.clone();
-        let history = page_history.clone();
-        let cursor = page_history_cursor.clone();
+        let navigation = navigation.clone();
         move || {
-            let target = {
-                let history = history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let current = cursor.load(Ordering::Acquire);
-                let Some(previous) = current.checked_sub(1) else { return; };
-                let Some(page) = history.get(previous).cloned() else { return; };
-                cursor.store(previous, Ordering::Release);
-                page
-            };
-            if let Some(ui) = weak.upgrade() {
-                ui.set_active_page(target.clone().into());
-                ui.invoke_navigate(target.into());
+            let Some(ui) = weak.upgrade() else { return; };
+            if ui.get_active_page() == "Подборка" {
+                ui.invoke_back_from_collection();
+                return;
+            }
+            let target = navigation.borrow_mut().step(-1);
+            if let Some(target) = target {
+                target.open(&ui);
             }
         }
     });
     window.on_navigation_forward_requested({
         let weak = weak.clone();
-        let history = page_history.clone();
-        let cursor = page_history_cursor.clone();
+        let navigation = navigation.clone();
         move || {
-            let target = {
-                let history = history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let current = cursor.load(Ordering::Acquire);
-                let Some(next) = current.checked_add(1).filter(|next| *next < history.len()) else { return; };
-                let Some(page) = history.get(next).cloned() else { return; };
-                cursor.store(next, Ordering::Release);
-                page
-            };
-            if let Some(ui) = weak.upgrade() {
-                ui.set_active_page(target.clone().into());
-                ui.invoke_navigate(target.into());
+            let Some(ui) = weak.upgrade() else { return; };
+            let target = navigation.borrow_mut().step(1);
+            if let Some(target) = target {
+                target.open(&ui);
             }
         }
     });
     window.on_navigate({
         let weak = weak.clone();
-        let page_history = page_history.clone();
-        let page_history_cursor = page_history_cursor.clone();
+        let navigation = navigation.clone();
         let local_music = local_music.clone();
         let local_page_active = local_page_active.clone();
         let local_filters = local_filters.clone();
@@ -5929,37 +6088,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let history_page_active = history_page_active.clone();
         let history_render_revision = history_render_revision.clone();
         let history = history.clone();
-        let lyrics_page_active = lyrics_page_active.clone();
-        let latest_lyrics_request = latest_lyrics_request.clone();
-        let requested_lyrics_generation = requested_lyrics_generation.clone();
-        let lyrics_view = lyrics_view.clone();
-        let lyrics_api = api.clone();
-        let lyrics_owner = queue_owner.clone();
-        let lyrics_player = player.clone();
-        let lyrics_local_music = local_music.clone();
-        let lyrics_recordings = recordings.clone();
-        let lyrics_cache = lyrics_cache.clone();
-        let lyric_choices = lyric_choices.clone();
-        let lyrics_runtime = runtime.handle().clone();
-        let lyric_version_search = latest_lyric_version_search.clone();
-        let lyric_version_preview = latest_lyric_version_preview.clone();
-        let lyric_version_selection = latest_lyric_version_selection.clone();
         let library_context = home_library_context.clone();
         move |page| {
-            let history_index = {
-                let mut history = page_history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let cursor = page_history_cursor.load(Ordering::Acquire).min(history.len().saturating_sub(1));
-                if history.get(cursor).is_none_or(|current| current != page.as_str()) {
-                    history.truncate(cursor + 1);
-                    history.push(page.to_string());
-                    page_history_cursor.store(history.len() - 1, Ordering::Release);
-                }
-                page_history_cursor.load(Ordering::Acquire)
-            };
             if let Some(ui) = weak.upgrade() {
-                let history_len = page_history.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
-                ui.set_can_go_back(history_index > 0);
-                ui.set_can_go_forward(history_index + 1 < history_len);
+                navigation.borrow_mut().record(NavigationTarget::Page(page.to_string()), &ui);
             }
             let category = library_context
                 .state
@@ -5972,17 +6104,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ordering::Release,
             );
             history_page_active.store(page == "История", Ordering::Release);
-            lyrics_page_active.store(page == "Текст", Ordering::Release);
-            if page != "Текст" {
-                latest_lyrics_request.fetch_add(1, Ordering::AcqRel);
-                lyric_version_search.fetch_add(1, Ordering::AcqRel);
-                lyric_version_preview.fetch_add(1, Ordering::AcqRel);
-                lyric_version_selection.fetch_add(1, Ordering::AcqRel);
-                if let Some(ui) = weak.upgrade() {
-                    ui.set_lyric_versions_open(false);
-                    ui.set_lyric_version_busy(false);
-                }
-            }
             let request = home_requests.fetch_add(1, Ordering::AcqRel) + 1;
             if page == "Очередь" {
                 if let Some(ui) = weak.upgrade() {
@@ -6032,7 +6153,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = LocalFilters::default();
                 if let Some(ui) = weak.upgrade() {
                     ui.set_library_category("local".into());
-                    ui.set_search_query("".into());
+                    ui.set_local_query("".into());
                     ui.set_library_artist("Все исполнители".into());
                     ui.set_library_album("Все альбомы".into());
                     ui.set_feed_status("Загружаем локальную коллекцию…".into());
@@ -6089,27 +6210,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
                 return;
             }
-            if page == "Текст" {
-                request_current_lyrics(
-                    LyricsRequest {
-                        weak: weak.clone(),
-                        latest: latest_lyrics_request.clone(),
-                        requested_generation: requested_lyrics_generation.clone(),
-                        active: lyrics_page_active.clone(),
-                        owner: lyrics_owner.clone(),
-                        player: lyrics_player.clone(),
-                        api: lyrics_api.clone(),
-                        local_music: lyrics_local_music.clone(),
-                        recordings: lyrics_recordings.clone(),
-                        lyrics: lyrics_cache.clone(),
-                        choices: lyric_choices.clone(),
-                        view: lyrics_view.clone(),
-                        runtime: lyrics_runtime.clone(),
-                    },
-                    true,
-                );
-                return;
-            }
             let browse_id = match page.as_str() {
                 "Главная" => "FEmusic_home",
                 "Обзор" => "FEmusic_explore",
@@ -6122,7 +6222,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if page == "Главная" { "Загружаем подборки…" } else { "Загружаем музыку…" }.into(),
                 );
                 ui.set_catalog_has_more(false);
+                ui.set_catalog_error(false);
                 ui.set_catalog_loading(true);
+                ui.set_tracks(ModelRc::default());
+                ui.set_tracks_scroll_y(0.0);
             }
             let api = home_api.clone();
             let weak = weak.clone();
@@ -6136,39 +6239,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let lyrics_request = LyricsRequest {
+        weak: weak.clone(),
+        latest: latest_lyrics_request.clone(),
+        requested_generation: requested_lyrics_generation.clone(),
+        active: lyrics_page_active.clone(),
+        owner: queue_owner.clone(),
+        player: player.clone(),
+        api: api.clone(),
+        local_music: local_music.clone(),
+        recordings: recordings.clone(),
+        lyrics: lyrics_cache.clone(),
+        choices: lyric_choices.clone(),
+        view: lyrics_view.clone(),
+        runtime: runtime.handle().clone(),
+    };
     window.on_refresh_lyrics_requested({
-        let weak = weak.clone();
-        let latest = latest_lyrics_request.clone();
-        let requested_generation = requested_lyrics_generation.clone();
-        let active = lyrics_page_active.clone();
-        let owner = queue_owner.clone();
-        let player = player.clone();
-        let api = api.clone();
-        let local_music = local_music.clone();
-        let recordings = recordings.clone();
-        let lyrics = lyrics_cache.clone();
-        let choices = lyric_choices.clone();
-        let view = lyrics_view.clone();
-        let runtime = runtime.handle().clone();
-        move || {
-            request_current_lyrics(
-                LyricsRequest {
-                    weak: weak.clone(),
-                    latest: latest.clone(),
-                    requested_generation: requested_generation.clone(),
-                    active: active.clone(),
-                    owner: owner.clone(),
-                    player: player.clone(),
-                    api: api.clone(),
-                    local_music: local_music.clone(),
-                    recordings: recordings.clone(),
-                    lyrics: lyrics.clone(),
-                    choices: choices.clone(),
-                    view: view.clone(),
-                    runtime: runtime.clone(),
-                },
-                true,
-            );
+        let request = lyrics_request.clone();
+        move || request_current_lyrics(request.clone(), true)
+    });
+    window.on_lyrics_visibility({
+        let version_search = latest_lyric_version_search.clone();
+        let version_preview = latest_lyric_version_preview.clone();
+        let version_selection = latest_lyric_version_selection.clone();
+        move |visible| {
+            lyrics_request.active.store(visible, Ordering::Release);
+            if visible {
+                request_current_lyrics(lyrics_request.clone(), false);
+            } else {
+                lyrics_request.latest.fetch_add(1, Ordering::AcqRel);
+                lyrics_request.requested_generation.store(u64::MAX, Ordering::Release);
+                version_search.fetch_add(1, Ordering::AcqRel);
+                version_preview.fetch_add(1, Ordering::AcqRel);
+                version_selection.fetch_add(1, Ordering::AcqRel);
+                if let Some(ui) = lyrics_request.weak.upgrade() {
+                    ui.set_lyric_versions_open(false);
+                    ui.set_lyric_version_busy(false);
+                }
+            }
         }
     });
 
@@ -6232,8 +6340,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
     });
-    let search_feed_state = catalog_feed_state.clone();
-    let search_api = api.clone();
     let search_runtime = runtime.handle().clone();
     let search_requests = latest_request.clone();
     let search_catalog = catalog.clone();
@@ -6242,7 +6348,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let search_local_filters = local_filters.clone();
     let search_local_loaded = local_loaded.clone();
     let search_local_loading = local_loading.clone();
-    window.on_search_requested({
+    window.on_local_search_requested({
         let weak = weak.clone();
         move |query| {
             let query = query.trim().to_owned();
@@ -6273,26 +6379,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
                 return;
             }
+        }
+    });
+    window.on_search_requested({
+        let weak = weak.clone();
+        let navigation = navigation.clone();
+        let local_active = local_page_active.clone();
+        let history_active = history_page_active.clone();
+        let latest = latest_request.clone();
+        let api = api.clone();
+        let catalog = catalog.clone();
+        let feed_state = catalog_feed_state.clone();
+        let runtime = runtime.handle().clone();
+        move |query| {
+            let query = query.trim().to_owned();
             if query.is_empty() {
-                if let Some(ui) = weak.upgrade() {
-                    ui.set_feed_status("Введи название трека или исполнителя".into());
-                }
                 return;
             }
-            let request = search_requests.fetch_add(1, Ordering::AcqRel) + 1;
+            local_active.store(false, Ordering::Release);
+            history_active.store(false, Ordering::Release);
+            let request = latest.fetch_add(1, Ordering::AcqRel) + 1;
             if let Some(ui) = weak.upgrade() {
                 ui.set_active_page("Поиск".into());
+                navigation.borrow_mut().record(NavigationTarget::Search(query.clone()), &ui);
+                ui.set_catalog_error(false);
                 ui.set_feed_status("Ищем музыку…".into());
                 ui.set_catalog_has_more(false);
                 ui.set_catalog_loading(true);
                 ui.set_tracks(ModelRc::new(VecModel::from(Vec::<Track>::new())));
             }
-            let api = search_api.clone();
+            let api = api.clone();
             let weak = weak.clone();
-            let latest = search_requests.clone();
-            let catalog = search_catalog.clone();
-            let feed_state = search_feed_state.clone();
-            search_runtime.spawn(async move {
+            let latest = latest.clone();
+            let catalog = catalog.clone();
+            let feed_state = feed_state.clone();
+            runtime.spawn(async move {
                 let result = api.search(query).await;
                 show_feed(weak, request, latest, catalog, feed_state, false, result);
             });
@@ -6902,7 +7023,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let enqueue_runtime = runtime.handle().clone();
     window.on_enqueue_track_requested({
         let weak = weak.clone();
-        move |row_key| {
+        move |row_key, next| {
             let item = enqueue_catalog
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6921,7 +7042,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 enqueue_sequence.fetch_add(1, Ordering::Relaxed)
             );
             let changed = if enqueue_owner.snapshot().queue.is_some() {
-                enqueue_owner.insert(item, false, queue_key)
+                enqueue_owner.insert(item, next, queue_key)
             } else {
                 enqueue_owner
                     .replace(manual_queue(item, queue_key))
@@ -6932,7 +7053,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
             refresh_queue_view(weak.clone(), enqueue_owner.clone());
-            set_status(weak.clone(), "Трек добавлен в очередь.");
+            set_status(weak.clone(), if next { "Будет играть следующим." } else { "Трек добавлен в очередь." });
             let owner = enqueue_owner.clone();
             let player = enqueue_player.clone();
             let session = enqueue_session.clone();
@@ -8039,26 +8160,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         });
                         if let Some(item) = artwork_item {
-                            let image_url = item.image.clone();
-                            let item_id = item.id.clone();
-                            let is_local = item.source.as_deref() == Some("local");
                             tokio::spawn(async move {
-                                let path = if is_local {
-                                    artwork_local
-                                        .artwork(item_id.clone(), false)
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                        .and_then(|_| {
-                                            artwork_local.cover_url(&item_id).and_then(|url| {
-                                                url::Url::parse(&url).ok()?.to_file_path().ok()
-                                            })
-                                        })
-                                } else if image_url.is_empty() {
-                                    None
-                                } else {
-                                    artwork_remote.load(&image_url).await.ok()
-                                };
+                                let path = load_player_artwork(&item, &artwork_local, &artwork_remote).await;
                                 let _ = slint::invoke_from_event_loop(move || {
                                     if artwork_latest.load(Ordering::Acquire) != artwork_request {
                                         return;
@@ -8166,7 +8269,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let weak = event_weak.clone();
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(ui) = weak.upgrade() {
-                                    if ui.get_active_page() == "Текст" {
+                                    if ui.get_lyrics_view_open() {
                                         ui.set_lyric_current_index(lyric_index(
                                             &lyrics,
                                             position - f64::from(ui.get_lyric_offset()),

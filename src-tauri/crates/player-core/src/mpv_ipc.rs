@@ -1,5 +1,6 @@
 //! mpv JSON IPC uses local Unix sockets or Windows named pipes; never TCP.
 use std::path::{Path, PathBuf};
+pub type Endpoint = PathBuf;
 #[cfg(unix)]
 pub type Stream = tokio::net::UnixStream;
 #[cfg(windows)]
@@ -24,7 +25,8 @@ pub fn endpoint(directory: &Path) -> PathBuf {
 pub async fn connect(path: &Path) -> std::io::Result<Stream> {
     #[cfg(unix)]
     {
-        Stream::connect(path).await
+        let address = crate::platform::SocketPath::new(path)?;
+        Stream::connect(address.as_path()).await
     }
     #[cfg(windows)]
     {
@@ -51,7 +53,10 @@ pub fn present(path: &Path) -> bool {
 pub fn cleanup(path: &Path) {
     #[cfg(unix)]
     {
-        let _ = std::fs::remove_file(path);
+        use std::os::unix::fs::FileTypeExt;
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+            let _ = std::fs::remove_file(path);
+        }
     }
     #[cfg(windows)]
     {

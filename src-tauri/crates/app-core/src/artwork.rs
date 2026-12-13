@@ -9,6 +9,31 @@ pub struct Artwork {
     gate: Semaphore,
 }
 
+fn artwork_url(raw: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw).map_err(|_| "Некорректная обложка")?;
+    let host = url.host_str().unwrap_or_default();
+    let trusted = host == "ytimg.com"
+        || host.ends_with(".ytimg.com")
+        || host == "googleusercontent.com"
+        || host.ends_with(".googleusercontent.com")
+        || host == "ggpht.com"
+        || host.ends_with(".ggpht.com")
+        || host == "cdn-images.dzcdn.net"
+        || host == "www.gstatic.com"
+        // Generated playlist artwork, including personalised mix collages.
+        // No account cookies are sent, and redirects remain disabled.
+        || host == "music.youtube.com" && url.path().starts_with("/image/");
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || !trusted
+    {
+        return Err("Недопустимый адрес обложки".into());
+    }
+    Ok(url)
+}
+
 impl Artwork {
     pub fn new(directory: PathBuf) -> Result<Self, String> {
         Ok(Self {
@@ -23,27 +48,25 @@ impl Artwork {
     }
 
     pub async fn load(&self, raw: &str) -> Result<PathBuf, String> {
-        let url = reqwest::Url::parse(raw).map_err(|_| "Некорректная обложка")?;
-        let host = url.host_str().unwrap_or_default();
-        if url.scheme() != "https"
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.port().is_some()
-            || !(host == "ytimg.com"
-                || host.ends_with(".ytimg.com")
-                || host == "googleusercontent.com"
-                || host.ends_with(".googleusercontent.com"))
-        {
-            return Err("Недопустимый адрес обложки".into());
-        }
+        self.load_at(raw, 256).await
+    }
+    /// Expanded-player artwork has its own bounded cache entry. Small shelves
+    /// retain 256px decoding and never need to hold a full cover in memory.
+    pub async fn load_large(&self, raw: &str) -> Result<PathBuf, String> {
+        self.load_at(raw, 1024).await
+    }
+    async fn load_at(&self, raw: &str, size: u32) -> Result<PathBuf, String> {
+        let url = artwork_url(raw)?;
         let _permit = self
             .gate
             .acquire()
             .await
             .map_err(|_| "Загрузка обложек остановлена")?;
-        let path = self
-            .directory
-            .join(format!("{:x}.png", Sha1::digest(raw.as_bytes())));
+        let path = self.directory.join(if size == 256 {
+            format!("{:x}.png", Sha1::digest(raw.as_bytes()))
+        } else {
+            format!("{:x}-{size}.png", Sha1::digest(raw.as_bytes()))
+        });
         if path.is_file() {
             return Ok(path);
         }
@@ -68,7 +91,7 @@ impl Artwork {
             let thumbnail = reader
                 .decode()
                 .map_err(|_| "Некорректное изображение")?
-                .thumbnail(256, 256);
+                .thumbnail(size, size);
             let mut output = std::io::Cursor::new(Vec::new());
             thumbnail
                 .write_to(&mut output, image::ImageFormat::Png)
@@ -91,5 +114,33 @@ impl Artwork {
         .await
         .map_err(|_| "Не удалось обработать обложку")??;
         Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::artwork_url;
+
+    #[test]
+    fn generated_youtube_and_static_covers_keep_the_network_boundary() {
+        for raw in [
+            "https://music.youtube.com/image/synthetic-cover",
+            "https://www.gstatic.com/youtube/media/ytm/images/synthetic.png",
+            "https://lh3.googleusercontent.com/synthetic-cover",
+        ] {
+            assert!(artwork_url(raw).is_ok(), "{raw}");
+        }
+        for raw in [
+            "http://music.youtube.com/image/synthetic",
+            "https://music.youtube.com.evil.org/image/synthetic",
+            "https://evil.gstatic.com/synthetic.png",
+            "https://www.gstatic.com.evil.org/synthetic.png",
+            "https://user@www.gstatic.com/synthetic.png",
+            "https://music.youtube.com/youtubei/v1/browse",
+            "https://www.gstatic.com:8443/synthetic.png",
+            "file:///tmp/synthetic.png",
+        ] {
+            assert!(artwork_url(raw).is_err(), "{raw}");
+        }
     }
 }

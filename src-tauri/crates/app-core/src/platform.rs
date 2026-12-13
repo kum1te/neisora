@@ -1,7 +1,36 @@
 //! Filesystem and process primitives with explicit native security behavior.
 use std::{io, path::Path};
 #[cfg(windows)]
+mod instance_windows;
+#[cfg(windows)]
 pub mod windows;
+#[cfg(unix)]
+pub fn effective_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+#[cfg(windows)]
+pub use instance_windows::{ProfileInstance, ProfileLock};
+
+/// Call before GTK or worker threads start, in the process hosting WebKit.
+/// Qt rendering does not use this flag. Other GPUs retain WebKit defaults.
+/// See https://bugs.webkit.org/show_bug.cgi?id=324551.
+pub fn configure_webkit_graphics() {
+    let mode = std::env::var("NEISORA_RENDERER").unwrap_or_else(|_| "auto".into());
+    match mode.as_str() {
+        "native" => std::env::remove_var("WEBKIT_DISABLE_DMABUF_RENDERER"),
+        "safe" => std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1"),
+        _ if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+            && std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && std::path::Path::new("/sys/module/nvidia").exists() =>
+        {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+        }
+        _ => (),
+    }
+}
+pub fn safe_webkit_renderer() -> bool {
+    std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER").is_ok_and(|v| v == "1")
+}
 
 /// Holds exclusive write ownership of a profile for the lifetime of a shell.
 /// Keep the lock inode after drop so another process cannot lock a replacement
@@ -47,6 +76,44 @@ impl ProfileLock {
     }
 }
 
+/// Keep the directory open until bind/connect completes. On Linux the kernel
+/// resolves this short alias to the same private socket even for deep profiles.
+/// Only use it inside this process, never as a path passed to a child.
+#[cfg(unix)]
+pub struct SocketPath<'a> {
+    path: std::borrow::Cow<'a, Path>,
+    _parent: Option<std::fs::File>,
+}
+
+#[cfg(unix)]
+impl<'a> SocketPath<'a> {
+    pub fn new(path: &'a Path) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        if path.as_os_str().len() >= 108 {
+            use std::os::fd::AsRawFd;
+            let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let parent = std::fs::File::open(dir)?;
+            let alias = std::path::PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()))
+                .join(name);
+            return Ok(Self {
+                path: alias.into(),
+                _parent: Some(parent),
+            });
+        }
+        Ok(Self {
+            path: path.into(),
+            _parent: None,
+        })
+    }
+    pub fn as_path(&self) -> &Path {
+        self.path.as_ref()
+    }
+}
+
 /// Owns one profile and its fixed local activation endpoint. A second launch
 /// sends exactly one byte to the owner and returns `Ok(None)` without opening
 /// another application window.
@@ -63,15 +130,17 @@ impl ProfileInstance {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixDatagram;
 
+        let path = directory.join("instance.sock");
+        let address = SocketPath::new(&path)?;
+        let endpoint = address.as_path();
         let lock = match ProfileLock::acquire(directory) {
             Ok(lock) => lock,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 let socket = UnixDatagram::unbound()?;
                 socket.set_write_timeout(Some(std::time::Duration::from_millis(100)))?;
-                let endpoint = directory.join("instance.sock");
                 // The owner may still be binding after acquiring the lock.
                 for _ in 0..20 {
-                    if socket.send_to(&[1], &endpoint).is_ok() {
+                    if socket.send_to(&[1], endpoint).is_ok() {
                         return Ok(None);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(25));
@@ -83,13 +152,14 @@ impl ProfileInstance {
             Err(error) => return Err(error),
         };
 
-        let path = directory.join("instance.sock");
-        match std::fs::remove_file(&path) {
-            Ok(()) => (),
+        use std::os::unix::fs::FileTypeExt;
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(&path)?,
+            Ok(_) => return Err(io::Error::other("Путь сокета занят другим файлом")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
         }
-        let socket = UnixDatagram::bind(&path)?;
+        let socket = UnixDatagram::bind(endpoint)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         socket.set_nonblocking(true)?;
         Ok(Some(Self {
@@ -108,7 +178,10 @@ impl ProfileInstance {
 impl Drop for ProfileInstance {
     fn drop(&mut self) {
         // The profile lock remains held until this endpoint has been removed.
-        let _ = std::fs::remove_file(&self.path);
+        use std::os::unix::fs::FileTypeExt;
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_socket()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -157,6 +230,38 @@ mod profile_lock_tests {
         std::fs::hard_link(&target, dir.join("instance.lock")).unwrap();
         assert!(ProfileLock::acquire(&dir).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn activation_never_deletes_an_unrelated_file() {
+        let dir = test_dir("occupied");
+        let path = dir.join("instance.sock");
+        std::fs::write(&path, b"keep").unwrap();
+        assert!(ProfileInstance::acquire(&dir).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        std::fs::remove_file(&path).unwrap();
+        let first = ProfileInstance::acquire(&dir).unwrap().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"keep").unwrap();
+        drop(first);
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn long_profile_path_keeps_activation_inside_profile() {
+        let dir = test_dir(&"ю".repeat(55));
+        assert!(dir.as_os_str().len() > 108);
+        let mut first = ProfileInstance::acquire(&dir).unwrap().unwrap();
+        assert!(dir.join("instance.sock").exists());
+        assert!(ProfileInstance::acquire(&dir).unwrap().is_none());
+        let mut message = [0; 2];
+        assert_eq!(first.take_socket().unwrap().recv(&mut message).unwrap(), 1);
+        assert_eq!(message, [1, 0]);
+        drop(first);
+        assert!(!dir.join("instance.sock").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

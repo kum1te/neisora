@@ -17,10 +17,13 @@ pub mod local_music;
 pub mod lyric_choices;
 pub mod lyrics;
 pub mod model;
+pub mod native_login;
 pub mod network;
 pub mod platform;
 pub mod playlists;
 pub mod queue;
 pub mod session;
 pub mod sharing;
+#[cfg(target_os = "linux")]
+pub mod ui_migration;
 pub mod wallpaper;

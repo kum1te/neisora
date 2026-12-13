@@ -93,7 +93,11 @@ impl Store {
     }
     /// Offset is scoped to a track and its explicit recording, or automatic matching.
     pub async fn offset(&self, id: &str) -> Result<f64, String> {
-        let choice = self.get(id).await?;
+        let choice = if crate::model::valid_local_track_id(id) {
+            None
+        } else {
+            self.get(id).await?
+        };
         let key = format!(
             "{id}:{}",
             choice
@@ -109,7 +113,9 @@ impl Store {
         expected_version: Option<u64>,
         delta: Option<f64>,
     ) -> Result<f64, String> {
-        if !valid_id(id) || delta.is_some_and(|value| !value.is_finite() || value.abs() > 30.0) {
+        if !(valid_id(id) || crate::model::valid_local_track_id(id))
+            || delta.is_some_and(|value| !value.is_finite() || value.abs() > 30.0)
+        {
             return Err("Некорректное смещение текста".into());
         }
         // Lock the choice through persistence so a concurrent version switch
@@ -231,6 +237,32 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn local_offsets_are_private_persistent_and_do_not_allow_remote_choices() {
+        let directory =
+            std::env::temp_dir().join(format!("neisora-local-lyric-offset-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let id = "local:0123456789abcdef0123456789abcdef01234567";
+        let store = Store::new(directory.clone());
+        assert_eq!(store.offset(id).await.unwrap(), 0.0);
+        assert_eq!(
+            store.shift_offset(id, None, Some(-0.5)).await.unwrap(),
+            -0.5
+        );
+        assert_eq!(
+            Store::new(directory.clone()).offset(id).await.unwrap(),
+            -0.5
+        );
+        assert!(store.shift_offset(id, Some(1), Some(0.5)).await.is_err());
+        assert!(store.set(id.into(), None).await.is_err());
+        assert!(store
+            .shift_offset("local:../../private", None, Some(0.5))
+            .await
+            .is_err());
+        assert_eq!(store.shift_offset(id, None, None).await.unwrap(), 0.0);
+        assert_eq!(Store::new(directory.clone()).offset(id).await.unwrap(), 0.0);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
     #[tokio::test]
     async fn choices_survive_restart_and_late_fetch_cannot_restore_reset_selection() {
         let directory =

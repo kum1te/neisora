@@ -284,6 +284,61 @@ impl Cache {
         })
     }
 }
+// Statistics is opt-in. Only public track metadata goes to the existing catalog.
+pub async fn genre(item: &model::Item, duration: f64) -> Option<String> {
+    if item.source.as_deref() == Some("local")
+        || item.id.len() != 11
+        || item.title.len() > 500
+        || item.subtitle.len() > 500
+        || duration <= 0.
+    {
+        return None;
+    }
+    let artist = lyrics::performer(&item.subtitle);
+    if artist.is_empty() {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()
+        .ok()?;
+    let query = format!(
+        "{} {}",
+        lyrics::primary_artist(artist),
+        lyrics::clean_title(&item.title, artist)
+    );
+    let response = client
+        .get("https://api.deezer.com/search")
+        .query(&[("q", query.as_str()), ("limit", "10")])
+        .send()
+        .await
+        .ok()?;
+    let tracks: serde_json::Value = crate::network::json(response, 512 * 1024).await.ok()?;
+    let album = tracks["data"].as_array()?.iter().find_map(|t| {
+        if !matches(
+            &item.title,
+            artist,
+            duration,
+            t["title"].as_str()?,
+            t["artist"]["name"].as_str()?,
+            t["duration"].as_f64()?,
+            item.is_music_video,
+        ) {
+            return None;
+        }
+        t["album"]["id"].as_u64()
+    })?;
+    let response = client
+        .get(format!("https://api.deezer.com/album/{album}"))
+        .send()
+        .await
+        .ok()?;
+    let data: serde_json::Value = crate::network::json(response, 1024 * 1024).await.ok()?;
+    let name = data["genres"]["data"][0]["name"].as_str()?.trim();
+    (!name.is_empty() && name.len() <= 100).then(|| name.to_owned())
+}
 #[cfg(test)]
 mod tests {
     use super::*;

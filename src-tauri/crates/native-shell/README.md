@@ -33,12 +33,14 @@ selection; compositor grouping still awaits a live desktop check.
 Collection Back restores its source list, search text, loaded continuation state
 and scroll position. Up to four source lists are retained in memory and bound
 to the account session; restored rows receive fresh request keys.
-Below 1100px the shell replaces its sidebar with a section selector and uses a
-three-row player with metadata, likes/share, transport, volume and seeking.
-The minimum is now 420px with a stacked header/search and compact collection
-actions at narrow widths. Home, queue and account settings have been inspected
-at 420px in an isolated software-rendered display; the remaining forms and
-dialog interactions still need their functional pass.
+The classic Slint shell uses a borderless 1360×860 startup window with a
+420×440 minimum. Navigation collapses to an icon rail at 1000px and remains
+scrollable in short windows. The player switches to two rows at 760px and
+uses narrower controls at 540px. It keeps the navigation, search, transport,
+queue and volume accessible at the minimum size. The expanded player can
+display local or provider lyric lines and their timing controls beside the
+cover, or below it in a narrow window. The queue overlay uses the same
+generation-bound selections and edits as the full queue view.
 Browser import uses a selector and explicit action. Local folder controls and
 filters occupy their own rows; playlist editing and saving a queue use stacked
 fields with an action row instead of fixed-width horizontal forms.

@@ -1,0 +1,515 @@
+//! The UI can request only these intents. Validate bounds before any service I/O.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
+enum Command {
+    Initialize,
+    Discord {
+        id: String,
+        enabled: bool,
+        local: bool,
+    },
+    SystemOutput {
+        key: String,
+    },
+    Language {
+        code: String,
+    },
+    Statistics {
+        operation: String,
+        days: u32,
+    },
+    Stop,
+    RepeatMode {
+        mode: String,
+    },
+    VisualizerActive {
+        enabled: bool,
+    },
+    LyricsVisibility {
+        enabled: bool,
+    },
+    VisualizerPreferences {
+        mode: String,
+        intensity: f64,
+        sensitivity: Option<f64>,
+        speed: f64,
+    },
+    PlaylistPick {
+        key: String,
+    },
+    PlaylistTracks,
+    PlaylistList {
+        #[serde(default)]
+        more: bool,
+    },
+    PlaylistSearch {
+        query: String,
+    },
+    PlaylistChoose {
+        key: String,
+    },
+    PlaylistClose {
+        generation: String,
+    },
+    PlaylistResetSearch,
+    MoreFeed,
+    SaveCollection {
+        saved: bool,
+        generation: String,
+    },
+    PlaylistCreate {
+        title: String,
+        #[serde(default)]
+        description: String,
+        privacy: String,
+        #[serde(default)]
+        source: String,
+        #[serde(default)]
+        generation: String,
+        #[serde(default, rename = "trackId")]
+        track_id: String,
+    },
+    PlaylistChange {
+        change: Value,
+        generation: String,
+    },
+    Like {
+        liked: bool,
+        id: String,
+        generation: String,
+    },
+    Share {
+        key: String,
+        #[serde(default)]
+        generation: String,
+    },
+    ShareService {
+        youtube: bool,
+    },
+    Equalizer {
+        profiles: super::equalizer::Profiles,
+        operation: String,
+        name: String,
+        revision: String,
+    },
+    CopyShare,
+    OpenShare,
+    Diagnostics,
+    CopyDiagnostics,
+    ClearDiagnostics,
+    DismissNotice,
+    Lyrics {
+        #[serde(default)]
+        refresh: bool,
+    },
+    LyricVersions {
+        #[serde(default)]
+        query: String,
+    },
+    LyricPreview {
+        id: u64,
+    },
+    LyricSelect {
+        id: u64,
+    },
+    LyricReset,
+    LyricOffset {
+        #[serde(default)]
+        delta: Option<f64>,
+    },
+    Settings,
+    Login {
+        browser: String,
+    },
+    CancelLogin,
+    Logout,
+    Theme {
+        id: String,
+    },
+    ThemeSave {
+        theme: neisora_core::appearance::Theme,
+    },
+    ThemeDelete {
+        id: String,
+    },
+    FollowWallpaper {
+        enabled: bool,
+    },
+    PlaylistItem {
+        key: String,
+        generation: String,
+        operation: String,
+    },
+    AudioOutput {
+        id: String,
+    },
+    AudioRefresh,
+    ListeningSync {
+        enabled: bool,
+    },
+    Sleep {
+        mode: String,
+        #[serde(default)]
+        minutes: u32,
+    },
+    Back,
+    Forward,
+    Refresh,
+    Home,
+    Overview,
+    Mixes,
+    Liked,
+    History,
+    ClearHistory,
+    Library {
+        category: String,
+    },
+    RemoveQueued {
+        positions: Vec<usize>,
+        generation: String,
+    },
+    MoveQueued {
+        from: usize,
+        to: usize,
+        generation: String,
+    },
+    ClearFollowing {
+        generation: String,
+    },
+    MoreQueue {
+        generation: String,
+    },
+    UndoQueue,
+    Local {
+        #[serde(default)]
+        query: String,
+        #[serde(default)]
+        artist: String,
+        #[serde(default)]
+        album: String,
+    },
+    Search {
+        query: String,
+    },
+    Browse {
+        key: String,
+    },
+    Play {
+        key: String,
+    },
+    Enqueue {
+        key: String,
+        #[serde(default)]
+        next: bool,
+    },
+    Select {
+        index: usize,
+        generation: String,
+    },
+    Next,
+    Previous,
+    Toggle,
+    Seek {
+        value: f64,
+        generation: String,
+    },
+    Volume {
+        value: f64,
+    },
+    VolumeLive {
+        value: f64,
+    },
+    Repeat,
+    Shuffle,
+    Artwork {
+        image: String,
+        #[serde(default)]
+        large: bool,
+    },
+    AddFolder {
+        url: String,
+    },
+    RemoveFolder {
+        id: String,
+    },
+    ScanLocal,
+    MoreLocal,
+    SmokePlay,
+    SmokeRemote,
+}
+
+pub(super) fn parse(raw: &[u8]) -> Option<(String, Value, Option<u64>)> {
+    let mut value: Value = serde_json::from_slice(raw).ok()?;
+    let account = match value.as_object_mut()?.remove("account") {
+        Some(value) => Some(value.as_str()?.parse::<u64>().ok()?),
+        None => None,
+    };
+    let command: Command = serde_json::from_value(value.clone()).ok()?;
+    let canonical = serde_json::to_value(&command).ok()?;
+    if value.as_object()?.keys().any(|key| {
+        !canonical
+            .as_object()
+            .is_some_and(|allowed| allowed.contains_key(key))
+    }) {
+        return None;
+    }
+    let bounded = |s: &str, max| s.len() <= max && !s.chars().any(|c| c == '\0');
+    let valid = match command {
+        Command::Discord { id, enabled, local } => {
+            super::discord::Config { id, enabled, local }.valid()
+        }
+        Command::Language { code } => matches!(code.as_str(), "ru" | "en"),
+        Command::Statistics { operation, days } => {
+            matches!(
+                operation.as_str(),
+                "show" | "hide" | "enable" | "disable" | "clear"
+            ) && matches!(days, 1 | 7 | 30 | 365)
+        }
+        Command::SystemOutput { key } => {
+            key.is_empty() || (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+        }
+        Command::Equalizer {
+            profiles,
+            operation,
+            name,
+            revision,
+        } => {
+            profiles.valid()
+                && matches!(
+                    operation.as_str(),
+                    "edit" | "new" | "select" | "remove" | "link" | "unlink"
+                )
+                && bounded(&name, 144)
+                && revision.parse::<u64>().is_ok()
+        }
+        Command::RepeatMode { mode } => ["off", "all", "one"].contains(&mode.as_str()),
+        Command::VisualizerPreferences {
+            mode,
+            intensity,
+            sensitivity,
+            speed,
+        } => {
+            ["off", "ribbon", "rings", "waves", "orbit", "dunes"].contains(&mode.as_str())
+                && sensitivity.is_none_or(|v| (0.0..=1.0).contains(&v))
+                && intensity.is_finite()
+                && (0.0..=1.0).contains(&intensity)
+                && speed.is_finite()
+                && (0.5..=2.0).contains(&speed)
+        }
+        Command::Like { id, generation, .. } => {
+            id.len() == 11
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+                && generation.parse::<u64>().is_ok()
+        }
+        Command::Share { key, generation } => {
+            bounded(&key, 128) && (key != "current" || generation.parse::<u64>().is_ok())
+        }
+        Command::SaveCollection { generation, .. } => generation.parse::<u64>().is_ok(),
+        Command::PlaylistCreate {
+            title,
+            description,
+            privacy,
+            source,
+            generation,
+            track_id,
+        } => {
+            !title.trim().is_empty()
+                && title.chars().count() <= 150
+                && !title
+                    .chars()
+                    .any(|c| c.is_control() || c == '<' || c == '>')
+                && description.chars().count() <= 5000
+                && ["PRIVATE", "UNLISTED", "PUBLIC"].contains(&privacy.as_str())
+                && ["", "current", "queue", "choice"].contains(&source.as_str())
+                && (source.is_empty() || generation.parse::<u64>().is_ok())
+                && (source != "current"
+                    || track_id.len() == 11
+                        && track_id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'))
+        }
+        Command::PlaylistClose { generation } => generation.parse::<u64>().is_ok(),
+        Command::PlaylistChange { change, generation } => {
+            generation.parse::<u64>().is_ok()
+                && serde_json::from_value::<neisora_core::playlists::Change>(change).is_ok()
+        }
+        Command::LyricVersions { query } => bounded(&query, 800) && query.chars().count() <= 200,
+        Command::LyricPreview { id } | Command::LyricSelect { id } => {
+            id > 0 && id <= 9_007_199_254_740_991
+        }
+        Command::LyricOffset { delta } => delta.is_none_or(|d| d.is_finite() && d.abs() <= 30.0),
+        Command::Library { category } => {
+            ["playlists", "albums", "songs"].contains(&category.as_str())
+        }
+        Command::RemoveQueued {
+            positions,
+            generation,
+        } => {
+            !positions.is_empty()
+                && positions.len() <= 2000
+                && positions.iter().all(|i| *i < 100_000)
+                && generation.parse::<u64>().is_ok()
+        }
+        Command::MoveQueued {
+            from,
+            to,
+            generation,
+        } => from < 100_000 && to < 100_000 && generation.parse::<u64>().is_ok(),
+        Command::ClearFollowing { generation } => generation.parse::<u64>().is_ok(),
+        Command::MoreQueue { generation } => generation.parse::<u64>().is_ok(),
+        Command::Login { browser } => [
+            "native-login",
+            "firefox",
+            "chrome",
+            "chromium",
+            "brave",
+            "vivaldi",
+        ]
+        .contains(&browser.as_str()),
+        Command::Theme { id } => bounded(&id, 100),
+        Command::PlaylistItem {
+            key,
+            generation,
+            operation,
+        } => {
+            bounded(&key, 256)
+                && generation.parse::<u64>().is_ok()
+                && ["remove", "up", "down"].contains(&operation.as_str())
+        }
+        Command::ThemeDelete { id } => bounded(&id, 100) && id.starts_with("custom-"),
+        Command::ThemeSave { theme } => {
+            bounded(&theme.id, 100)
+                && theme.id.starts_with("custom-")
+                && !theme.name.trim().is_empty()
+                && bounded(&theme.name, 100)
+                && [
+                    &theme.accent,
+                    &theme.background,
+                    &theme.surface,
+                    &theme.text,
+                ]
+                .iter()
+                .all(|s| {
+                    s.len() == 7
+                        && s.starts_with('#')
+                        && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        }
+        Command::AudioOutput { id } => {
+            bounded(&id, 1024) && !id.is_empty() && !id.chars().any(char::is_control)
+        }
+        Command::Sleep { mode, minutes } => {
+            (mode == "off" || mode == "track") && minutes == 0
+                || mode == "minutes" && (1..=1440).contains(&minutes)
+        }
+        Command::Search { query } | Command::PlaylistSearch { query } => {
+            !query.trim().is_empty() && bounded(&query, 512)
+        }
+        Command::Local {
+            query,
+            artist,
+            album,
+        } => [&query, &artist, &album].iter().all(|s| bounded(s, 512)),
+        Command::Play { key }
+        | Command::Browse { key }
+        | Command::PlaylistPick { key }
+        | Command::PlaylistChoose { key } => bounded(&key, 128),
+        Command::Enqueue { key, next } => {
+            let _ = next;
+            bounded(&key, 128)
+        }
+        Command::Select { index, generation } => {
+            index < 100_000 && generation.parse::<u64>().is_ok()
+        }
+        Command::Seek { value, generation } => {
+            value.is_finite()
+                && (0.0..=604800.0).contains(&value)
+                && generation.parse::<u64>().is_ok()
+        }
+        Command::Volume { value } | Command::VolumeLive { value } => {
+            value.is_finite() && (0.0..=100.0).contains(&value)
+        }
+        Command::Artwork { image, .. } => bounded(&image, 16 * 1024),
+        Command::AddFolder { url } => {
+            bounded(&url, 16 * 1024)
+                && url::Url::parse(&url).is_ok_and(|u| {
+                    u.scheme() == "file"
+                        && u.query().is_none()
+                        && u.fragment().is_none()
+                        && u.to_file_path().is_ok()
+                })
+        }
+        Command::RemoveFolder { id } => id.len() == 40 && id.bytes().all(|c| c.is_ascii_hexdigit()),
+        _ => true,
+    };
+    if !valid {
+        return None;
+    }
+    Some((value["action"].as_str()?.to_owned(), value, account))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sensitivity_bounds_and_legacy_preferences() {
+        for (value, allowed) in [
+            (-0.1, false),
+            (0., true),
+            (0.45, true),
+            (1., true),
+            (1.01, false),
+        ] {
+            let cmd = serde_json::json!({"action":"visualizer-preferences","mode":"waves","speed":1,"intensity":0.55,"sensitivity":value});
+            assert_eq!(parse(cmd.to_string().as_bytes()).is_some(), allowed);
+        }
+        let old: neisora_core::appearance::VisualizerPreferences =
+            serde_json::from_str(r#"{"mode":"dunes","intensity":0.8,"speed":1.2}"#).unwrap();
+        assert_eq!(
+            (old.sensitivity, old.intensity, old.speed),
+            (0.45, 0.8, 1.2)
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_commands_nonlocal_folders_and_invalid_payloads_before_io() {
+        for raw in [
+            r#"{"action":"run","path":"/bin/sh"}"#,
+            r#"{"action":"add-folder","url":"https://outside.invalid/music"}"#,
+            r#"{"action":"select","index":-1,"generation":"1"}"#,
+            r#"{"action":"volume","value":101}"#,
+            r#"{"action":"home","injected":true}"#,
+            r#"{"action":"home","account":1}"#,
+            r#"{"action":"home","account":"invalid"}"#,
+            r#"{"action":"like","liked":true,"id":"short","generation":"1"}"#,
+            r#"{"action":"playlist-change","generation":"1","change":{"action":"delete","playlistId":"PLtest","extra":true}}"#,
+            r##"{"action":"theme-save","theme":{"id":"custom-test","name":"Fixture","accent":"#wrong!","background":"#000000","surface":"#111111","text":"#ffffff"}}"##,
+            r#"{"action":"theme-delete","id":"violet"}"#,
+            r#"{"action":"playlist-item","key":"1:0:1","generation":"1","operation":"execute"}"#,
+            r#"{"action":"more-queue","generation":"invalid"}"#,
+            r#"{"action":"playlist-close"}"#,
+            r#"{"action":"playlist-close","generation":"invalid"}"#,
+            r#"{"action":"seek","value":12}"#,
+            r#"{"action":"seek","value":12,"generation":"invalid"}"#,
+            r#"{"action":"seek","value":-1,"generation":"1"}"#,
+        ] {
+            assert!(
+                parse(raw.as_bytes()).is_none(),
+                "accepted synthetic payload: {raw}"
+            );
+        }
+        assert_eq!(
+            parse(br#"{"action":"home","account":"2"}"#).unwrap().2,
+            Some(2)
+        );
+        assert!(parse(br#"{"action":"local","query":"test"}"#).is_some());
+        assert!(parse(br#"{"action":"playlist-close","generation":"17"}"#).is_some());
+        assert!(parse(br#"{"action":"seek","value":12,"generation":"1"}"#).is_some());
+        assert!(parse(br#"{"action":"add-folder","url":"file:///tmp/synthetic-music"}"#).is_some());
+    }
+}

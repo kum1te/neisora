@@ -145,14 +145,18 @@ pub struct WallpaperChanges {
 
 impl WallpaperChanges {
     pub async fn changed(&mut self) -> Option<()> {
-        self.receiver.recv().await
+        self.receiver.recv().await?;
+        // Atomic saves can deliver separate rename-to and paired rename events.
+        // Consume a short burst before re-reading the final file once.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        while self.receiver.try_recv().is_ok() {}
+        Some(())
     }
 }
 
 /// Watch the relevant local desktop settings file without polling or spawning
 /// a helper process. The watcher lives as long as the returned value.
 pub fn watch_changes() -> Result<WallpaperChanges, String> {
-    use notify::Watcher;
     let config_dir = dirs::config_dir().ok_or("Не найден каталог настроек рабочего стола")?;
     let desktop = std::env::var("XDG_CURRENT_DESKTOP")
         .unwrap_or_default()
@@ -171,9 +175,25 @@ pub fn watch_changes() -> Result<WallpaperChanges, String> {
     {
         targets.push(config_dir.join("dconf/user"));
     }
+    watch_targets(targets)
+}
+
+fn watch_targets(targets: Vec<PathBuf>) -> Result<WallpaperChanges, String> {
+    use notify::{EventKind, Watcher};
     let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    let settings_paths = targets.clone();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        if event.is_ok() {
+        // Reading desktop settings generates Access events too. Forwarding them
+        // would make refresh -> read -> refresh loop forever. Keep directory
+        // watches for atomic replacement, but only react to the settings file.
+        let changed = event.is_ok_and(|event| {
+            event.need_rescan()
+                || (matches!(
+                    event.kind,
+                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+                ) && event.paths.iter().any(|path| settings_paths.contains(path)))
+        });
+        if changed {
             let _ = sender.try_send(());
         }
     })
@@ -204,6 +224,60 @@ pub fn watch_changes() -> Result<WallpaperChanges, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn settings_reads_do_not_refresh_but_atomic_replacements_do() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        struct Directory(PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = Directory(std::env::temp_dir().join(format!(
+            "neisora-wallpaper-watch-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        std::fs::create_dir(&directory.0).unwrap();
+        let target = directory.0.join("config.json");
+        std::fs::write(&target, b"original").unwrap();
+        let mut changes = watch_targets(vec![target.clone()]).unwrap();
+        for _ in 0..10 {
+            std::fs::read(&target).unwrap();
+        }
+        std::fs::write(directory.0.join("unrelated.json"), b"unrelated").unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), changes.changed())
+                .await
+                .is_err()
+        );
+
+        let replacement = directory.0.join("replacement.tmp");
+        std::fs::write(&replacement, b"replaced").unwrap();
+        std::fs::rename(replacement, &target).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), changes.changed())
+                .await
+                .unwrap(),
+            Some(())
+        );
+        std::fs::read(&target).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), changes.changed())
+                .await
+                .is_err()
+        );
+
+        std::fs::write(&target, b"modified").unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), changes.changed())
+                .await
+                .unwrap(),
+            Some(())
+        );
+    }
 
     #[test]
     fn hyprland_json_accepts_only_local_absolute_paths() {

@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory(prefix='neisora-listening-https-') as temporary
         def do_GET(self):
             url = self.record()
             if url.path == '/':
-                data = b'ytcfg.set({"INNERTUBE_CONTEXT":{"client":{"clientName":"WEB_REMIX","clientVersion":"1.fixture"}}});'
+                data = b'ytcfg.set({"STS":20123,"INNERTUBE_CONTEXT":{"client":{"clientName":"WEB_REMIX","clientVersion":"1.fixture"}}});'
                 self.send_response(200)
                 self.send_header('Content-Length', str(len(data)))
                 self.end_headers()
@@ -57,11 +57,13 @@ with tempfile.TemporaryDirectory(prefix='neisora-listening-https-') as temporary
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             self.record(body)
             assert body['videoId'] == 'abcdefghijk'
-            assert body['playbackContext']['contentPlaybackContext']['signatureTimestamp'] > 0
+            assert body['playbackContext']['contentPlaybackContext']['signatureTimestamp'] == 20123
             response = {'videoDetails': {'videoId': 'abcdefghijk'}, 'playbackTracking': {
                 name: {'baseUrl': 'https://s.youtube.com/api/stats/'+path+'?docid=abcdefghijk&ei=fixture'}
                 for name, path in [('videostatsPlaybackUrl', 'playback'), ('videostatsWatchtimeUrl', 'watchtime')]}}
             response['playbackTracking']['youtubeRemarketingUrl'] = {'baseUrl': 'https://outside.invalid/not-requested'}
+            if body['context']['client']['clientName'] == 'WEB_REMIX':
+                response = {'playabilityStatus': {'status': 'UNPLAYABLE'}}
             data=json.dumps(response).encode()
             self.send_response(200)
             self.send_header('Content-Length', str(len(data)))
@@ -78,7 +80,7 @@ with tempfile.TemporaryDirectory(prefix='neisora-listening-https-') as temporary
         env = os.environ | {'NEISORA_LISTENING_TLS_FIXTURE': str(root),
                             'NEISORA_LISTENING_TLS_PORT': str(server.server_address[1])}
         subprocess.run(['cargo', 'test', '--locked', '--manifest-path', 'src-tauri/Cargo.toml',
-                        'listening::tests::https_contract', '--', '--ignored', '--nocapture'],
+                        '-p', 'neisora-player', 'listening::tests::https_contract', '--', '--ignored', '--nocapture'],
                        env=env, check=True, timeout=180)
     finally:
         server.shutdown()

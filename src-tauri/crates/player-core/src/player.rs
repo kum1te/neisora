@@ -10,9 +10,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
-#[cfg(not(all(feature = "native-mpv", target_os = "linux")))]
+#[cfg(not(feature = "native-mpv"))]
 use std::{path::Path, process::Stdio};
-#[cfg(not(all(feature = "native-mpv", target_os = "linux")))]
+#[cfg(not(feature = "native-mpv"))]
 use tokio::process::Child;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -54,6 +54,17 @@ struct ActivePlayback {
     generation: u64,
     entry: i64,
 }
+struct PendingPlayback<'a> {
+    slot: &'a AtomicU64,
+    generation: u64,
+}
+impl Drop for PendingPlayback<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .slot
+            .compare_exchange(self.generation, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
 pub struct Player {
     pub listening: Arc<crate::listening::Listening>,
     output: Arc<crate::audio_output::Output>,
@@ -62,21 +73,26 @@ pub struct Player {
     sleep: Arc<crate::sleep_timer::SleepTimer>,
     api: crate::api::Api,
     directory: PathBuf,
-    socket: PathBuf,
-    #[cfg(not(all(feature = "native-mpv", target_os = "linux")))]
+    socket: crate::transport::Endpoint,
+    #[cfg(not(feature = "native-mpv"))]
     child: Mutex<Option<Child>>,
-    #[cfg(all(feature = "native-mpv", target_os = "linux"))]
+    #[cfg(feature = "native-mpv")]
+    equalizer: Mutex<crate::equalizer::Equalizer>,
+    #[cfg(feature = "native-mpv")]
     native_server: Mutex<Option<crate::native_mpv_ipc::Server>>,
-    #[cfg(all(feature = "native-mpv", target_os = "linux"))]
+    #[cfg(feature = "native-mpv")]
     media_relay: Result<crate::media_relay::MediaRelay, String>,
     state: Arc<Mutex<PlayerState>>,
     streams: Mutex<HashMap<String, (Instant, StreamInfo)>>,
     flights: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     generation: Arc<AtomicU64>,
     recovered_generation: AtomicU64,
+    pending_generation: AtomicU64,
+    shutting_down: AtomicBool,
     mpv_epoch: Arc<AtomicU64>,
     playback: Arc<Mutex<Option<ActivePlayback>>>,
     session_epoch: AtomicU64,
+    smooth: bool,
     transition: Mutex<()>,
     extraction_limit: Semaphore,
     play_change: Notify,
@@ -85,6 +101,11 @@ pub struct Player {
     seek_serial: AtomicU64,
     seek_lock: Mutex<()>,
     current_track: watch::Sender<String>,
+}
+
+fn fade_db(x: f64) -> f64 {
+    let amplitude = 0.5 - 0.5 * (std::f64::consts::PI * x).cos();
+    20. * amplitude.max(0.001).log10()
 }
 
 fn resume_position(position: f64) -> Result<f64, String> {
@@ -104,7 +125,11 @@ fn valid_video_id(id: &str) -> bool {
 
 #[cfg(feature = "native-only-extractor")]
 fn native_extract_error_class(error: &str) -> &'static str {
-    if error.contains("не разрешил воспроизведение") {
+    if error == "YouTube требует подтверждения сессии" {
+        "session_verification_required"
+    } else if error == "YouTube требует входа для этой записи" {
+        "login_required"
+    } else if error.contains("не разрешил воспроизведение") {
         "playability_rejected"
     } else if error.contains("адаптивные форматы") || error.contains("audio-only формат")
     {
@@ -147,14 +172,14 @@ fn playback_end_is_broken(reason: &str, duration: f64, position: f64) -> bool {
     reason == "error"
         || (reason == "eof" && duration.is_finite() && duration > 0.0 && position + 2.0 < duration)
 }
-#[cfg(not(all(feature = "native-mpv", target_os = "linux")))]
-async fn connect_mpv(child: &mut Child, socket: &Path) -> Result<crate::mpv_ipc::Stream, String> {
+#[cfg(not(feature = "native-mpv"))]
+async fn connect_mpv(child: &mut Child, socket: &Path) -> Result<crate::transport::Stream, String> {
     let started = Instant::now();
     loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             return Err(format!("mpv завершился при запуске: {status}"));
         }
-        if let Ok(stream) = crate::mpv_ipc::connect(socket).await {
+        if let Ok(stream) = crate::transport::connect(socket).await {
             return Ok(stream);
         }
         if started.elapsed() >= Duration::from_secs(5) {
@@ -164,6 +189,64 @@ async fn connect_mpv(child: &mut Child, socket: &Path) -> Result<crate::mpv_ipc:
     }
 }
 impl Player {
+    #[cfg(feature = "native-mpv")]
+    pub fn with_smooth_transitions(mut self) -> Self {
+        self.smooth = true;
+        self
+    }
+
+    // Only under transition. Separate attenuation keeps volume, MPRIS and
+    // persistence unchanged even when the user edits volume during a fade.
+    async fn gain(&self, db: f64) -> bool {
+        self.send(json!(["set_property", "volume-gain", db]))
+            .await
+            .is_ok()
+    }
+
+    async fn ramp(&self, rising: bool) {
+        let start = tokio::time::Instant::now();
+        for step in 1..=12 {
+            tokio::time::sleep_until(start + Duration::from_millis(step * 9)).await;
+            let x = step as f64 / 12.;
+            if !self.gain(fade_db(if rising { x } else { 1. - x })).await {
+                break;
+            }
+        }
+    }
+
+    async fn resume_audio(&self) -> Result<(), String> {
+        let faded = self.smooth && self.gain(-60.).await;
+        let result = self.send(json!(["set_property", "pause", false])).await;
+        if faded {
+            if result.is_ok() {
+                self.ramp(true).await;
+            }
+            self.gain(0.).await;
+        }
+        result.map(|_| ())
+    }
+
+    async fn quiet(&self, stop: bool) -> Result<(), String> {
+        let s = self.snapshot().await;
+        let fade = self.smooth && s.active && !s.paused && !s.buffering;
+        if fade {
+            self.ramp(false).await;
+            // Let the last attenuated samples reach the output. Otherwise
+            // mpv freezes the tail of the ramp and replays it on resume.
+            tokio::time::sleep(Duration::from_millis(65)).await;
+        }
+        let cmd = if stop {
+            json!(["stop"])
+        } else {
+            json!(["set_property", "pause", true])
+        };
+        let result = self.send(cmd).await;
+        if fade {
+            self.gain(0.).await;
+        }
+        result.map(|_| ())
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }
@@ -189,22 +272,27 @@ impl Player {
             diagnostics: Arc::new(Diagnostics::default()),
             events,
             sleep,
-            socket: crate::mpv_ipc::endpoint(&directory),
+            socket: crate::transport::endpoint(&directory),
             directory,
-            #[cfg(not(all(feature = "native-mpv", target_os = "linux")))]
+            #[cfg(not(feature = "native-mpv"))]
             child: Mutex::new(None),
-            #[cfg(all(feature = "native-mpv", target_os = "linux"))]
+            #[cfg(feature = "native-mpv")]
+            equalizer: Mutex::default(),
+            #[cfg(feature = "native-mpv")]
             native_server: Mutex::new(None),
-            #[cfg(all(feature = "native-mpv", target_os = "linux"))]
+            #[cfg(feature = "native-mpv")]
             media_relay: crate::media_relay::MediaRelay::new(),
             state: Arc::new(Mutex::new(state)),
             streams: Mutex::new(HashMap::new()),
             flights: Mutex::new(HashMap::new()),
             generation: Arc::new(AtomicU64::new(0)),
             recovered_generation: AtomicU64::new(0),
+            pending_generation: AtomicU64::new(0),
+            shutting_down: AtomicBool::new(false),
             mpv_epoch: Arc::new(AtomicU64::new(0)),
             playback: Arc::new(Mutex::new(None)),
             session_epoch: AtomicU64::new(0),
+            smooth: false,
             transition: Mutex::new(()),
             extraction_limit: Semaphore::new(2),
             play_change: Notify::new(),
@@ -246,30 +334,34 @@ impl Player {
     }
 
     async fn ensure(&self) -> Result<(), String> {
-        #[cfg(all(feature = "native-mpv", target_os = "linux"))]
+        #[cfg(feature = "native-mpv")]
         {
             self.ensure_native().await
         }
-        #[cfg(not(all(feature = "native-mpv", target_os = "linux")))]
+        #[cfg(not(feature = "native-mpv"))]
         {
             self.ensure_process().await
         }
     }
 
-    #[cfg(not(all(feature = "native-mpv", target_os = "linux")))]
+    #[cfg(not(feature = "native-mpv"))]
     async fn ensure_process(&self) -> Result<(), String> {
         let mut child = self.child.lock().await;
+        // Check under the same lock as shutdown, including queued device refreshes.
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("Плеер завершает работу".into());
+        }
         if let Some(c) = child.as_mut() {
             if c.try_wait().map_err(|e| e.to_string())?.is_none() {
-                if crate::mpv_ipc::present(&self.socket) {
+                if crate::transport::present(&self.socket) {
                     return Ok(());
                 }
                 let _ = c.kill().await;
                 let _ = c.wait().await;
             }
         }
-        if crate::mpv_ipc::present(&self.socket) {
-            crate::mpv_ipc::cleanup(&self.socket);
+        if crate::transport::present(&self.socket) {
+            crate::transport::cleanup(&self.socket);
         }
         let instance = self.mpv_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let mut cmd = crate::runtime::command("mpv")?;
@@ -312,13 +404,17 @@ impl Player {
         self.attach_monitor(instance, stream).await
     }
 
-    #[cfg(all(feature = "native-mpv", target_os = "linux"))]
+    #[cfg(feature = "native-mpv")]
     async fn ensure_native(&self) -> Result<(), String> {
         let mut server = self.native_server.lock().await;
+        // Check under the same lock as shutdown, including queued device refreshes.
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("Плеер завершает работу".into());
+        }
         if server
             .as_ref()
             .is_some_and(crate::native_mpv_ipc::Server::is_running)
-            && crate::mpv_ipc::present(&self.socket)
+            && crate::transport::present(&self.socket)
         {
             return Ok(());
         }
@@ -338,16 +434,27 @@ impl Player {
             ("network-timeout".into(), "12".into()),
             ("volume".into(), volume),
         ];
+        if self.smooth {
+            // Sink latency affects transport fades. Leave the network cache alone.
+            options.push(("audio-buffer".into(), "0.05".into()));
+            #[cfg(target_os = "linux")]
+            options.push(("pulse-buffer".into(), "40".into()));
+        }
         if let Ok(ao) = std::env::var("VESPER_MPV_AO") {
             options.push(("ao".into(), ao));
         }
-        if self.visualizer.load(Ordering::Relaxed) {
-            options.push(("af".into(), crate::visualizer::FILTER.into()));
+        let filters = self
+            .equalizer
+            .lock()
+            .await
+            .filters(self.visualizer.load(Ordering::Acquire))?;
+        if !filters.is_empty() {
+            options.push(("af".into(), filters));
         }
         *server = Some(crate::native_mpv_ipc::Server::start(self.socket.clone(), options).await?);
         drop(server);
         let instance = self.mpv_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        let stream = crate::mpv_ipc::connect(&self.socket)
+        let stream = crate::transport::connect(&self.socket)
             .await
             .map_err(|error| error.to_string())?;
         self.attach_monitor(instance, stream).await
@@ -356,7 +463,7 @@ impl Player {
     async fn attach_monitor(
         &self,
         instance: u64,
-        mut stream: crate::mpv_ipc::Stream,
+        mut stream: crate::transport::Stream,
     ) -> Result<(), String> {
         let epoch = self.mpv_epoch.clone();
         for (id, name) in [
@@ -461,7 +568,7 @@ impl Player {
                                 crate::player_events::StreamFailure {
                                     id: track.id.clone(),
                                     generation: track.generation,
-                                    position: snapshot.position,
+                                    position: end_position,
                                 },
                             ));
                         } else if reason == "eof" && !sleep.on_track_end().await {
@@ -543,7 +650,7 @@ impl Player {
     }
 
     async fn send(&self, command: Value) -> Result<Value, String> {
-        let mut stream = crate::mpv_ipc::connect(&self.socket)
+        let mut stream = crate::transport::connect(&self.socket)
             .await
             .map_err(|_| "Плеер ещё не запущен".to_owned())?;
         stream
@@ -785,7 +892,12 @@ impl Player {
         let account_epoch = self.api.session_generation();
         let signature_timestamp = self.api.signature_timestamp().await?;
         #[cfg(feature = "native-extractor")]
-        let response = self.api.extraction_player(id, signature_timestamp).await?;
+        let response = self
+            .api
+            .playback_player(id, signature_timestamp, account_epoch)
+            .await?;
+        #[cfg(feature = "native-extractor")]
+        let mut extraction_agent = response.user_agent;
         #[cfg(not(feature = "native-extractor"))]
         let response = self
             .api
@@ -825,13 +937,16 @@ impl Player {
                     if let Some(timestamp) =
                         crate::youtube_extractor::player_signature_timestamp(&player_js)
                     {
-                        let corrected_response =
-                            self.api.extraction_player(id, Some(timestamp)).await?;
+                        let corrected_response = self
+                            .api
+                            .playback_player(id, Some(timestamp), account_epoch)
+                            .await?;
                         if player_epoch != self.session_epoch.load(Ordering::SeqCst)
                             || account_epoch != self.api.session_generation()
                         {
                             return Err("Сессия изменилась. Повтори запрос.".into());
                         }
+                        extraction_agent = corrected_response.user_agent;
                         if corrected_response["videoDetails"]["videoId"]
                             .as_str()
                             .is_some_and(|response_id| response_id != id)
@@ -847,7 +962,7 @@ impl Player {
                             return Ok(StreamInfo {
                                 url: format.ready_url().unwrap().as_str().to_owned(),
                                 headers: Vec::new(),
-                                user_agent: crate::api::EXTRACTION_UA.to_owned(),
+                                user_agent: extraction_agent.to_owned(),
                             });
                         }
                         if let Some(raw_player_url) = corrected_response["assets"]["js"].as_str() {
@@ -917,7 +1032,7 @@ impl Player {
             url,
             headers: Vec::new(),
             #[cfg(feature = "native-extractor")]
-            user_agent: crate::api::EXTRACTION_UA.to_owned(),
+            user_agent: extraction_agent.to_owned(),
             #[cfg(not(feature = "native-extractor"))]
             user_agent: crate::api::UA.to_owned(),
         })
@@ -1002,7 +1117,7 @@ impl Player {
         result
     }
     async fn load_inner(&self, stream: &StreamInfo) -> Result<i64, String> {
-        #[cfg(all(feature = "native-mpv", target_os = "linux"))]
+        #[cfg(feature = "native-mpv")]
         let load_url = if valid_media_url(&stream.url) {
             self.media_relay
                 .as_ref()
@@ -1012,7 +1127,7 @@ impl Player {
         } else {
             stream.url.clone()
         };
-        #[cfg(not(all(feature = "native-mpv", target_os = "linux")))]
+        #[cfg(not(feature = "native-mpv"))]
         let load_url = stream.url.clone();
         self.send(json!(["set_property", "user-agent", stream.user_agent]))
             .await?;
@@ -1028,7 +1143,7 @@ impl Player {
             stream.headers
         ]))
         .await?;
-        let mut connection = crate::mpv_ipc::connect(&self.socket)
+        let mut connection = crate::transport::connect(&self.socket)
             .await
             .map_err(|e| e.to_string())?;
         connection
@@ -1141,10 +1256,33 @@ impl Player {
             self.send(json!(["seek", position, "absolute+exact"]))
                 .await?;
         }
-        self.send(json!(["set_property", "pause", false])).await?;
+        self.resume_audio().await?;
         Ok(())
     }
 
+    /// Interrupt resolution or confirmed-load waiting without dropping native
+    /// engine initialization halfway through. The caller should await its play
+    /// future when this returns true; false means no initialization is in flight.
+    pub fn interrupt_pending(&self) -> bool {
+        let pending = self.pending_generation.load(Ordering::SeqCst);
+        if pending == 0 {
+            return false;
+        }
+        if self
+            .generation
+            .compare_exchange(
+                pending,
+                pending.wrapping_add(1),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            self.play_change.notify_waiters();
+            self.listening.gap(pending);
+        }
+        true
+    }
     pub async fn play(&self, id: String, position: f64, automatic: bool) -> Result<(), String> {
         if !valid_video_id(&id) {
             return Err("Некорректный ID трека".into());
@@ -1152,6 +1290,11 @@ impl Player {
         let position = resume_position(position)?;
         let Some(generation) = self.sleep.begin_play(automatic, &self.generation).await else {
             return Ok(());
+        };
+        self.pending_generation.store(generation, Ordering::SeqCst);
+        let _pending = PendingPlayback {
+            slot: &self.pending_generation,
+            generation,
         };
         self.play_change.notify_waiters();
         self.listening.begin(&id, generation);
@@ -1164,7 +1307,7 @@ impl Player {
                 return Ok(());
             }
             *self.playback.lock().await = None;
-            self.send(json!(["stop"])).await?;
+            self.quiet(true).await?;
         }
         match self.start_stream(&id, generation, false, position).await {
             Ok(()) => Ok(()),
@@ -1192,6 +1335,11 @@ impl Player {
         let Some(generation) = self.sleep.begin_play(automatic, &self.generation).await else {
             return Ok(());
         };
+        self.pending_generation.store(generation, Ordering::SeqCst);
+        let _pending = PendingPlayback {
+            slot: &self.pending_generation,
+            generation,
+        };
         self.play_change.notify_waiters();
         self.listening.begin(&id, generation);
         self.current_track.send_replace(id.clone());
@@ -1202,7 +1350,7 @@ impl Player {
             return Ok(());
         }
         *self.playback.lock().await = None;
-        self.send(json!(["stop"])).await?;
+        self.quiet(true).await?;
         self.send(json!(["set_property", "pause", true])).await?;
         let changed = self.play_change.notified();
         tokio::pin!(changed);
@@ -1228,7 +1376,7 @@ impl Player {
             self.send(json!(["seek", position, "absolute+exact"]))
                 .await?;
         }
-        self.send(json!(["set_property", "pause", false])).await?;
+        self.resume_audio().await?;
         Ok(())
     }
 
@@ -1313,25 +1461,49 @@ impl Player {
         }
         self.audio_snapshot_locked().await
     }
+    #[cfg(feature = "native-mpv")]
+    pub async fn set_equalizer(&self, next: crate::equalizer::Equalizer) -> Result<(), String> {
+        next.validate()?;
+        // Same lock order as startup. Do not start mpv for a settings edit.
+        let server = self.native_server.lock().await;
+        let mut current = self.equalizer.lock().await;
+        if *current == next {
+            return Ok(());
+        }
+        if server
+            .as_ref()
+            .is_some_and(crate::native_mpv_ipc::Server::is_running)
+            && crate::transport::present(&self.socket)
+        {
+            self.send(json!([
+                "neisora-eq",
+                next,
+                self.visualizer.load(Ordering::Acquire)
+            ]))
+            .await?;
+        }
+        *current = next;
+        Ok(())
+    }
+
     pub async fn set_visualizer(&self, enabled: bool) -> Result<(), String> {
         // Serialize configuration with mpv startup AND other filter changes.
-        #[cfg(not(all(feature = "native-mpv", target_os = "linux")))]
+        #[cfg(not(feature = "native-mpv"))]
         let mut child = self.child.lock().await;
+        #[cfg(feature = "native-mpv")]
+        let server = self.native_server.lock().await;
         if self.visualizer.load(Ordering::SeqCst) == enabled {
             return Ok(());
         }
-        #[cfg(all(feature = "native-mpv", target_os = "linux"))]
-        let alive = self
-            .native_server
-            .lock()
-            .await
+        #[cfg(feature = "native-mpv")]
+        let alive = server
             .as_ref()
             .is_some_and(crate::native_mpv_ipc::Server::is_running);
-        #[cfg(not(all(feature = "native-mpv", target_os = "linux")))]
+        #[cfg(not(feature = "native-mpv"))]
         let alive = child
             .as_mut()
             .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
-        if alive && crate::mpv_ipc::present(&self.socket) {
+        if alive && crate::transport::present(&self.socket) {
             if enabled {
                 self.send(json!(["af", "add", crate::visualizer::FILTER]))
                     .await?;
@@ -1354,7 +1526,7 @@ impl Player {
         if let Some(active) = self.playback.lock().await.as_mut() {
             active.generation = generation;
         }
-        if crate::mpv_ipc::present(&self.socket) {
+        if crate::transport::present(&self.socket) {
             self.send(json!(["set_property", "pause", true])).await?;
         }
         Ok(())
@@ -1362,6 +1534,24 @@ impl Player {
     pub async fn control(&self, action: String, value: Option<f64>) -> Result<(), String> {
         if action == "toggle" {
             self.sleep.allow_play(false).await;
+        }
+        if self.smooth && matches!(action.as_str(), "toggle" | "pause" | "stop") {
+            let generation = self.generation();
+            let _guard = self.transition.lock().await;
+            if generation != self.generation() {
+                return Ok(());
+            }
+            if action == "stop" {
+                self.listening.finish(None);
+                self.generation.fetch_add(1, Ordering::SeqCst);
+                self.play_change.notify_waiters();
+                self.current_track.send_replace(String::new());
+                return self.quiet(true).await;
+            }
+            if action == "toggle" && self.send(json!(["get_property", "pause"])).await? == true {
+                return self.resume_audio().await;
+            }
+            return self.quiet(false).await;
         }
         if action == "seek" {
             let sequence = self.seek_serial.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1390,7 +1580,7 @@ impl Player {
                     volume.to_string().as_bytes(),
                 )?;
             }
-            if !crate::mpv_ipc::present(&self.socket) {
+            if !crate::transport::present(&self.socket) {
                 return Ok(());
             }
         }
@@ -1422,43 +1612,68 @@ impl Player {
         self.play_change.notify_waiters();
         self.session_epoch.fetch_add(1, Ordering::SeqCst);
         self.streams.lock().await.clear();
-        #[cfg(all(feature = "native-mpv", target_os = "linux"))]
+        #[cfg(feature = "native-mpv")]
         if let Ok(relay) = &self.media_relay {
             relay.clear().await;
         }
     }
 
     pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
         self.listening.finish(None);
         self.mpv_epoch.fetch_add(1, Ordering::SeqCst);
         crate::process::terminate_all();
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.play_change.notify_waiters();
         self.current_track.send_replace(String::new());
-        #[cfg(all(feature = "native-mpv", target_os = "linux"))]
+        #[cfg(feature = "native-mpv")]
         if let Some(server) = self.native_server.lock().await.take() {
             server.shutdown().await;
         }
-        #[cfg(all(feature = "native-mpv", target_os = "linux"))]
+        #[cfg(feature = "native-mpv")]
         if let Ok(relay) = &self.media_relay {
             relay.shutdown().await;
         }
-        #[cfg(not(all(feature = "native-mpv", target_os = "linux")))]
+        #[cfg(not(feature = "native-mpv"))]
         if let Some(mut child) = self.child.lock().await.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
-        crate::mpv_ipc::cleanup(&self.socket);
+        crate::transport::cleanup(&self.socket);
         self.listening.flush().await;
     }
 
     pub async fn prefetch(&self, id: &str) -> Result<(), String> {
+        self.prefetch_inner(id, false).await
+    }
+
+    #[cfg(feature = "native-mpv")]
+    pub async fn prefetch_audio(&self, id: &str) -> Result<(), String> {
+        self.prefetch_inner(id, true).await
+    }
+
+    async fn prefetch_inner(&self, id: &str, _buffer_audio: bool) -> Result<(), String> {
         let mut track = self.current_track.subscribe();
-        let resolved = self.resolve(id);
+        let resolved = self.resolve_stream(id, false);
+        #[cfg(feature = "native-mpv")]
+        let epochs = (
+            self.session_epoch.load(Ordering::Acquire),
+            self.api.session_generation(),
+        );
         tokio::pin!(resolved);
         loop {
             tokio::select! {
-                result=&mut resolved=>return result.map(|_|()),
+                result=&mut resolved=>{
+                    let _stream=result?;
+                    #[cfg(feature = "native-mpv")]
+                    if _buffer_audio {
+                        if let Ok(relay)=&self.media_relay {
+                            relay.warm(&_stream.url,&_stream.user_agent,&_stream.headers,||
+                                epochs==(self.session_epoch.load(Ordering::Acquire),self.api.session_generation())).await;
+                        }
+                    }
+                    return Ok(())
+                },
                 _=track.changed()=>{if track.borrow().as_str()!=id{return Ok(());}}
             }
         }
@@ -1476,12 +1691,20 @@ impl Drop for CookieSnapshot {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        crate::mpv_ipc::cleanup(&self.socket);
+        crate::transport::cleanup(&self.socket);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fade_never_amplifies_or_changes_endpoints() {
+        assert_eq!(super::fade_db(0.), -60.);
+        assert_eq!(super::fade_db(1.), 0.);
+        for n in 1..=12 {
+            assert!(super::fade_db(n as f64 / 12.) > super::fade_db((n - 1) as f64 / 12.));
+        }
+    }
     use super::*;
     #[test]
     fn resume_position_rejects_invalid_values() {
@@ -1499,7 +1722,66 @@ mod tests {
         assert!(playback_end_is_broken("error", 3.0, 2.9));
         assert!(!playback_end_is_broken("stop", 3.0, 0.0));
     }
-    #[cfg(all(unix, not(all(feature = "native-mpv", target_os = "linux"))))]
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stream_failure_keeps_position_when_mpv_resets_time_before_end_file() {
+        let directory = std::env::temp_dir().join(format!(
+            "neisora-monitor-order-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let player = Player::new(
+            directory.clone(),
+            Arc::new(crate::sleep_timer::SleepTimer::default()),
+            crate::api::Api::new(directory.clone()).unwrap(),
+        );
+        player.mpv_epoch.store(1, Ordering::SeqCst);
+        player.generation.store(7, Ordering::SeqCst);
+        *player.playback.lock().await = Some(ActivePlayback {
+            id: "hLQl3WQQoQ0".into(),
+            generation: 7,
+            entry: 42,
+        });
+        let mut events = player.events.take_receiver().unwrap();
+        #[cfg(not(feature = "native-mpv"))]
+        let (mut native, monitor) = tokio::net::UnixStream::pair().unwrap();
+        #[cfg(feature = "native-mpv")]
+        let (mut native, monitor) = tokio::io::duplex(4096);
+        player.attach_monitor(1, monitor).await.unwrap();
+        for event in [
+            json!({"event":"start-file","playlist_entry_id":42}),
+            json!({"event":"property-change","name":"duration","data":120.0}),
+            json!({"event":"property-change","name":"time-pos","data":36.5}),
+            json!({"event":"property-change","name":"time-pos","data":null}),
+            json!({"event":"end-file","playlist_entry_id":41,"reason":"error"}),
+            json!({"event":"end-file","playlist_entry_id":42,"reason":"error"}),
+        ] {
+            native
+                .write_all(format!("{event}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        let failure = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(event) = events.recv().await {
+                if let crate::player_events::PlayerEvent::StreamError(error) = event {
+                    return error;
+                }
+            }
+            panic!("monitor closed without the current stream failure");
+        })
+        .await;
+        drop(native);
+        drop(player);
+        let _ = std::fs::remove_dir_all(directory);
+        let failure = failure.expect("monitor must report the failed stream");
+        assert_eq!(failure.id, "hLQl3WQQoQ0");
+        assert_eq!(failure.generation, 7);
+        assert_eq!(failure.position, 36.5);
+    }
+    #[cfg(all(unix, not(feature = "native-mpv")))]
     use tokio::process::Command;
     #[test]
     fn rejects_command_payloads_and_non_google_media() {
@@ -1544,7 +1826,7 @@ mod tests {
         assert!(!player.claim_recovery(1));
         assert!(player.claim_recovery(2));
     }
-    #[cfg(all(unix, not(all(feature = "native-mpv", target_os = "linux"))))]
+    #[cfg(all(unix, not(feature = "native-mpv")))]
     #[tokio::test]
     async fn load_waits_for_real_audio_and_reports_failed_open() {
         let dir = std::env::temp_dir().join(format!("vesper-mpv-test-{}", std::process::id()));

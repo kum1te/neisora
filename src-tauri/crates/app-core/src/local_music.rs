@@ -44,12 +44,29 @@ struct Record {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Index {
+    #[serde(skip)]
+    by_id: Vec<usize>,
     #[serde(default)]
     roots: Vec<Folder>,
     #[serde(default)]
     tracks: Vec<Record>,
     #[serde(default)]
     revision: u64,
+}
+impl Index {
+    // Store offsets only. Track IDs and paths remain owned by the records.
+    fn reindex(&mut self) {
+        self.by_id = (0..self.tracks.len()).collect();
+        self.by_id
+            .sort_unstable_by(|&a, &b| self.tracks[a].item.id.cmp(&self.tracks[b].item.id));
+    }
+    fn lookup(&self, id: &str) -> Option<&Record> {
+        let pos = self
+            .by_id
+            .binary_search_by(|&i| self.tracks[i].item.id.as_str().cmp(id))
+            .ok()?;
+        self.tracks.get(self.by_id[pos])
+    }
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,9 +84,19 @@ pub struct Page {
     pub albums: Vec<String>,
     pub status: Status,
 }
+struct FilterIndex {
+    revision: u64,
+    query: String,
+    artist: String,
+    album: String,
+    matches: Vec<usize>,
+    artists: Vec<String>,
+    albums: Vec<String>,
+}
 pub struct LocalMusic {
+    filter: Mutex<Option<FilterIndex>>,
     directory: PathBuf,
-    state: RwLock<Index>,
+    state: RwLock<Arc<Index>>,
     scanning: AtomicBool,
     wake: Arc<Notify>,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
@@ -133,10 +160,12 @@ impl LocalMusic {
                     .iter()
                     .any(|f| f.id == r.folder && r.path.starts_with(&f.path))
         });
+        state.reindex();
         let (updates, _) = broadcast::channel(16);
         Self {
             directory,
-            state: RwLock::new(state),
+            state: RwLock::new(Arc::new(state)),
+            filter: Mutex::new(None),
             scanning: AtomicBool::new(false),
             wake: Arc::new(Notify::new()),
             watcher: Mutex::new(None),
@@ -155,49 +184,109 @@ impl LocalMusic {
         }
     }
     pub fn page(&self, query: String, artist: String, album: String, offset: usize) -> Page {
-        let state = self.state.read().unwrap();
-        let q = query.to_lowercase();
-        let matches = state.tracks.iter().filter(|r| {
-            (artist.is_empty() || r.artist == artist)
-                && (album.is_empty() || r.album == album)
-                && (q.is_empty()
-                    || format!("{} {} {}", r.item.title, r.artist, r.album)
-                        .to_lowercase()
-                        .contains(&q))
-        });
-        let total = matches.clone().count();
-        let items = matches
-            .skip(offset)
-            .take(100)
-            .map(|r| r.item.clone())
-            .collect();
-        let mut artists = state
-            .tracks
-            .iter()
-            .map(|r| r.artist.clone())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>();
-        artists.sort();
-        artists.dedup();
-        artists.truncate(2000);
-        let mut albums = state
-            .tracks
-            .iter()
-            .filter(|r| artist.is_empty() || r.artist == artist)
-            .map(|r| r.album.clone())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>();
-        albums.sort();
-        albums.dedup();
-        albums.truncate(2000);
-        drop(state);
-        Page {
-            items,
-            total,
-            artists,
-            albums,
-            status: self.status(),
+        self.window(
+            &query,
+            &artist,
+            &album,
+            offset,
+            offset.saturating_add(100),
+            None,
+        )
+        .2
+    }
+    /// Return [start, end), rebuilding the prefix when a scan replaced the index.
+    /// On incremental appends the caller retains existing filter choices.
+    pub fn window(
+        &self,
+        query: &str,
+        artist: &str,
+        album: &str,
+        start: usize,
+        end: usize,
+        expected: Option<u64>,
+    ) -> (u64, usize, Page) {
+        let state = self.state.read().unwrap().clone();
+        let revision = state.revision;
+        let start = if expected.is_some_and(|v| v != revision) {
+            0
+        } else {
+            start
+        };
+        let query = query.to_lowercase();
+        let mut filter = self.filter.lock().unwrap();
+        if !filter.as_ref().is_some_and(|f| {
+            f.revision == revision && f.query == query && f.artist == artist && f.album == album
+        }) {
+            let mut matches = Vec::new();
+            let mut artists = HashSet::new();
+            let mut albums = HashSet::new();
+            for (i, r) in state.tracks.iter().enumerate() {
+                if !r.artist.is_empty() {
+                    artists.insert(r.artist.as_str());
+                }
+                if !artist.is_empty() && r.artist != artist {
+                    continue;
+                }
+                if !r.album.is_empty() {
+                    albums.insert(r.album.as_str());
+                }
+                if (album.is_empty() || r.album == album)
+                    && (query.is_empty()
+                        || format!("{} {} {}", r.item.title, r.artist, r.album)
+                            .to_lowercase()
+                            .contains(&query))
+                {
+                    matches.push(i);
+                }
+            }
+            fn sorted(set: HashSet<&str>) -> Vec<String> {
+                let mut values: Vec<_> = set.into_iter().collect();
+                values.sort_unstable();
+                values.into_iter().take(2000).map(str::to_owned).collect()
+            }
+            *filter = Some(FilterIndex {
+                revision,
+                query,
+                artist: artist.into(),
+                album: album.into(),
+                matches,
+                artists: sorted(artists),
+                albums: sorted(albums),
+            });
         }
+        let cached = filter.as_ref().unwrap();
+        let total = cached.matches.len();
+        let items = cached
+            .matches
+            .iter()
+            .skip(start)
+            .take(end.saturating_sub(start))
+            .map(|&i| state.tracks[i].item.clone())
+            .collect();
+        (
+            revision,
+            start,
+            Page {
+                items,
+                total,
+                artists: if start > 0 && expected.is_some() {
+                    Vec::new()
+                } else {
+                    cached.artists.clone()
+                },
+                albums: if start > 0 && expected.is_some() {
+                    Vec::new()
+                } else {
+                    cached.albums.clone()
+                },
+                status: Status {
+                    folders: state.roots.clone(),
+                    total: state.tracks.len(),
+                    scanning: self.scanning.load(Ordering::Relaxed),
+                    warning: self.warning.read().unwrap().clone(),
+                },
+            },
+        )
     }
     pub fn add_folder(&self, path: PathBuf) -> Result<(), String> {
         let path = std::fs::canonicalize(path).map_err(|_| "Папка недоступна")?;
@@ -215,7 +304,7 @@ impl LocalMusic {
         if state.roots.len() >= 32 {
             return Err("Можно подключить до 32 папок".into());
         }
-        let mut next = state.clone();
+        let mut next = (**state).clone();
         next.roots.push(Folder {
             volume: volume(&path),
             id: key(&path),
@@ -224,7 +313,7 @@ impl LocalMusic {
         });
         next.revision += 1;
         self.save(&next)?;
-        *state = next;
+        *state = Arc::new(next);
         drop(state);
         self.configure_watcher();
         self.request_scan();
@@ -235,12 +324,13 @@ impl LocalMusic {
             return Err("Некорректная папка".into());
         }
         let mut state = self.state.write().unwrap();
-        let mut next = state.clone();
+        let mut next = (**state).clone();
         next.roots.retain(|r| r.id != id);
         next.tracks.retain(|r| r.folder != id);
+        next.reindex();
         next.revision += 1;
         self.save(&next)?;
-        *state = next;
+        *state = Arc::new(next);
         drop(state);
         self.configure_watcher();
         self.request_scan();
@@ -318,9 +408,13 @@ impl LocalMusic {
         if old.roots.is_empty() {
             return Ok(());
         }
-        let by_path: HashMap<_, _> = old.tracks.iter().map(|r| (r.path.clone(), r)).collect();
-        let mut next = old.clone();
-        next.tracks.clear();
+        let by_path: HashMap<_, _> = old.tracks.iter().map(|r| (r.path.as_path(), r)).collect();
+        let mut next = Index {
+            by_id: Vec::new(),
+            roots: old.roots.clone(),
+            tracks: Vec::with_capacity(old.tracks.len()),
+            revision: old.revision.wrapping_add(1),
+        };
         let mut seen = HashSet::new();
         let mut warning = String::new();
         for root in &mut next.roots {
@@ -385,7 +479,7 @@ impl LocalMusic {
                     seen.insert(path.clone());
                     let modified = stamp(&meta);
                     if let Some(r) = by_path
-                        .get(&path)
+                        .get(path.as_path())
                         .filter(|r| r.stamp == modified && r.size == meta.len())
                     {
                         let mut r = (*r).clone();
@@ -422,13 +516,14 @@ impl LocalMusic {
                 r.item.title.to_lowercase(),
             )
         });
+        next.reindex();
         let mut state = self.state.write().unwrap();
         if state.revision != old.revision {
             self.request_scan();
             return Ok(());
         }
         self.save(&next)?;
-        *state = next;
+        *state = Arc::new(next);
         *self.warning.write().unwrap() = warning;
         Ok(())
     }
@@ -438,9 +533,7 @@ impl LocalMusic {
         }
         let state = self.state.read().unwrap();
         let r = state
-            .tracks
-            .iter()
-            .find(|r| r.item.id == id)
+            .lookup(id)
             .ok_or("Трек больше не входит в локальную медиатеку")?;
         let root = state
             .roots
@@ -465,11 +558,7 @@ impl LocalMusic {
             return Err("Некорректный трек".into());
         }
         let state = self.state.read().unwrap();
-        let record = state
-            .tracks
-            .iter()
-            .find(|r| r.item.id == id)
-            .ok_or("Трек не найден")?;
+        let record = state.lookup(id).ok_or("Трек не найден")?;
         Ok(self.directory.join("local-art").join(format!(
             "{}-{}-{}.jpg",
             &id[6..],
@@ -477,10 +566,12 @@ impl LocalMusic {
             if large { 800 } else { 240 }
         )))
     }
+    pub fn cached_artwork_path(&self, id: &str, large: bool) -> Option<PathBuf> {
+        self.art_path(id, large).ok().filter(|path| path.is_file())
+    }
+
     pub fn cover_url(&self, id: &str) -> Option<String> {
-        self.art_path(id, true)
-            .ok()
-            .filter(|p| p.is_file())
+        self.cached_artwork_path(id, true)
             .and_then(|p| reqwest::Url::from_file_path(p).ok())
             .map(|u| u.to_string())
     }
@@ -489,6 +580,36 @@ impl LocalMusic {
         id: String,
         large: bool,
     ) -> Result<Option<String>, String> {
+        self.prepare_artwork(id, large, |target, bytes| {
+            let bytes = match bytes {
+                Some(bytes) => bytes,
+                None => std::fs::read(target).map_err(|e| e.to_string())?,
+            };
+            Ok(format!(
+                "data:image/jpeg;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            ))
+        })
+        .await
+    }
+
+    /// Native shells consume the cached JPEG directly. The web shell keeps
+    /// its existing data URL contract and never receives a filesystem path.
+    pub async fn artwork_file(
+        self: &Arc<Self>,
+        id: String,
+        large: bool,
+    ) -> Result<Option<PathBuf>, String> {
+        self.prepare_artwork(id, large, |target, _| Ok(target))
+            .await
+    }
+
+    async fn prepare_artwork<T: Send + 'static>(
+        self: &Arc<Self>,
+        id: String,
+        large: bool,
+        deliver: impl FnOnce(PathBuf, Option<Vec<u8>>) -> Result<T, String> + Send + 'static,
+    ) -> Result<Option<T>, String> {
         let permit = self
             .art_gate
             .clone()
@@ -499,16 +620,10 @@ impl LocalMusic {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let target = library.art_path(&id, large)?;
-            if let Ok(bytes) = std::fs::metadata(&target)
-                .ok()
-                .filter(|m| m.len() <= 1024 * 1024)
-                .ok_or(())
-                .and_then(|_| std::fs::read(&target).map_err(|_| ()))
+            if std::fs::symlink_metadata(&target)
+                .is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= 1024 * 1024)
             {
-                return Ok(Some(format!(
-                    "data:image/jpeg;base64,{}",
-                    base64::engine::general_purpose::STANDARD.encode(bytes)
-                )));
+                return deliver(target, None).map(Some);
             }
             lofty::config::apply_global_options(
                 lofty::config::GlobalOptions::new().allocation_limit(16 * 1024 * 1024),
@@ -561,13 +676,24 @@ impl LocalMusic {
                     }
                 }
             }
-            Ok(Some(format!(
-                "data:image/jpeg;base64,{}",
-                base64::engine::general_purpose::STANDARD.encode(bytes)
-            )))
+            deliver(target, Some(bytes)).map(Some)
         })
         .await
         .map_err(|e| e.to_string())?
+    }
+    pub fn genre(&self, id: &str) -> Option<String> {
+        let path = self.resolve(id).ok()?;
+        lofty::config::apply_global_options(
+            lofty::config::GlobalOptions::new().allocation_limit(16 * 1024 * 1024),
+        );
+        let parsed = Probe::open(path)
+            .ok()?
+            .options(ParseOptions::new().read_cover_art(false))
+            .read()
+            .ok()?;
+        let tag = parsed.primary_tag().or_else(|| parsed.first_tag())?;
+        let name = trim(tag.genre());
+        (!name.is_empty()).then(|| name.chars().take(80).collect())
     }
     pub fn lyrics(&self, id: &str) -> Result<crate::lyrics::Lyrics, String> {
         let path = self.resolve(id)?;
@@ -637,6 +763,30 @@ mod tests {
         std::fs::write(path, bytes).unwrap();
     }
     #[test]
+    fn pages_reuse_filtered_offsets_only_until_rescan() {
+        let base = std::env::temp_dir().join(format!("neisora-pages-{}", std::process::id()));
+        std::fs::create_dir(&base).unwrap();
+        std::fs::create_dir(base.join("music")).unwrap();
+        for title in ["A", "B", "C"] {
+            wav(&base.join(format!("music/{title}.wav")));
+        }
+        let library = LocalMusic::new(base.clone());
+        library.add_folder(base.join("music")).unwrap();
+        library.scan().unwrap();
+        let (revision, _, first) = library.window("", "", "", 0, 2, None);
+        assert_eq!(first.items.len(), 2);
+        let (_, start, rest) = library.window("", "", "", 2, 4, Some(revision));
+        assert_eq!(start, 2);
+        assert_eq!(rest.items.len(), 1);
+        assert_eq!(library.window("b", "", "", 0, 10, None).2.total, 1);
+        std::fs::remove_file(base.join("music/A.wav")).unwrap();
+        library.scan().unwrap();
+        let (_, start, updated) = library.window("", "", "", 2, 4, Some(revision));
+        assert_eq!(start, 0);
+        assert_eq!(updated.items.len(), 2);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+    #[test]
     fn incremental_index_keeps_unmounted_music_and_rejects_symlink_escape() {
         let base = std::env::temp_dir().join(format!("neisora-local-index-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -672,12 +822,12 @@ mod tests {
             1
         );
         let original_volume = library.state.read().unwrap().roots[0].volume;
-        library.state.write().unwrap().roots[0].volume = Some(u64::MAX);
+        Arc::make_mut(&mut library.state.write().unwrap()).roots[0].volume = Some(u64::MAX);
         library.scan().unwrap();
         assert_eq!(library.status().total, 1);
         assert!(!library.status().folders[0].available);
         assert!(library.resolve(&id).is_err());
-        library.state.write().unwrap().roots[0].volume = original_volume;
+        Arc::make_mut(&mut library.state.write().unwrap()).roots[0].volume = original_volume;
         library.scan().unwrap();
         std::fs::rename(base.join("music"), base.join("offline")).unwrap();
         library.scan().unwrap();
@@ -751,6 +901,17 @@ mod tests {
             .unwrap()
             .contains("source.wav"));
         for (large, width) in [(false, 240), (true, 800)] {
+            let path = library
+                .artwork_file(page.items[0].id.clone(), large)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                library
+                    .cached_artwork_path(&page.items[0].id, large)
+                    .unwrap(),
+                path
+            );
             let encoded = library
                 .artwork(page.items[0].id.clone(), large)
                 .await
@@ -759,6 +920,7 @@ mod tests {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(encoded.split_once(',').unwrap().1)
                 .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
             let image = image::load_from_memory(&bytes).unwrap();
             assert_eq!(image.width(), width);
             assert_eq!(image.height(), width);

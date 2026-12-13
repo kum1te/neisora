@@ -15,6 +15,7 @@ members = [
     "crates/player-core",
     "crates/youtube-challenge",
     "crates/native-shell",
+    "crates/qt-shell",
 ]
 
 [features]
