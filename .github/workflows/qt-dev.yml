@@ -1,0 +1,83 @@
+name: Qt desktop
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qt-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            arch: linux_gcc_64
+          - platform: windows-x64
+            runner: windows-2022
+            arch: win64_msvc2022_64
+          - platform: macos-arm64
+            runner: macos-15
+            arch: clang_64
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      VESPER_MPV_AO: 'null'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libmpv-dev libdav1d-dev libwebkit2gtk-4.1-dev libgtk-3-dev libdbus-1-dev dbus-x11 libpulse0
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install mpv
+          echo "MPV_LIB_DIR=$(brew --prefix mpv)/lib" >> "$GITHUB_ENV"
+      - name: Prepare Windows libmpv
+        if: runner.os == 'Windows'
+        run: ./tools/qt-ci-windows.ps1
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06
+        with:
+          version: '6.11.3'
+          arch: ${{ matrix.arch }}
+          modules: qtmultimedia qtshadertools
+          cache: false
+      - name: Build Qt client and sign-in helper
+        run: cargo build --locked --manifest-path src-tauri/Cargo.toml -p neisora-qt -p neisora-login
+      - name: Verify executable
+        run: ./target/debug/neisora-qt --version
+      - name: Test native services and Qt adapter
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p neisora-core -p neisora-player -p neisora-qt -- --test-threads=1
+      - name: Check layouts and shutdown with disposable profiles
+        if: runner.os == 'Linux'
+        run: python3 tools/qt-exit-check.py target/debug/neisora-qt
+      - name: Collect development binaries
+        shell: bash
+        run: |
+          mkdir -p binaries
+          suffix=''
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          cp "target/debug/neisora-qt$suffix" "target/debug/neisora-login$suffix" binaries/
+          cp COPYRIGHT LICENSE src-tauri/crates/qt-shell/{README.md,native/fonts/Inter-OFL.txt} binaries/
+          python -c "import shutil; shutil.make_archive('neisora-${{ matrix.platform }}', 'tar', 'binaries')"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: neisora-dev-${{ matrix.platform }}
+          path: neisora-${{ matrix.platform }}.tar
+          if-no-files-found: error
+          retention-days: 5
