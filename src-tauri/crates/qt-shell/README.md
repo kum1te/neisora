@@ -39,7 +39,7 @@ arm64 builds. Each job builds with the workspace lockfile and exercises
 the native test suite. Linux also runs the offscreen layout and shutdown
 checks. Development artifacts expire after five days. The tar archives
 contain debug executables and notices. They require a matching development
-environment with Qt 6.10.3, its runtime modules and libmpv. The Windows job
+environment with Qt 6.10.3, its runtime modules and libmpv. Linux CI uses Ubuntu 26.04 to provide the volume-gain property required for smooth fades. Ubuntu 24.04 ships mpv 0.37, which lacks this property. The Windows job
 uses tools/qt-ci-windows.ps1 on the disposable runner. The workflow has
 read-only repository permissions and cannot publish releases.
 

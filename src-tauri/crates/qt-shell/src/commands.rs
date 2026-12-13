@@ -510,6 +510,9 @@ mod tests {
         assert!(parse(br#"{"action":"local","query":"test"}"#).is_some());
         assert!(parse(br#"{"action":"playlist-close","generation":"17"}"#).is_some());
         assert!(parse(br#"{"action":"seek","value":12,"generation":"1"}"#).is_some());
-        assert!(parse(br#"{"action":"add-folder","url":"file:///tmp/synthetic-music"}"#).is_some());
+        let dir = std::env::temp_dir().join("synthetic-music");
+        let folder = url::Url::from_file_path(dir).unwrap();
+        let command = serde_json::json!({"action":"add-folder","url":folder.as_str()});
+        assert!(parse(command.to_string().as_bytes()).is_some());
     }
 }

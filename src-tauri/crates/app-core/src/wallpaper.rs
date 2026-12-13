@@ -279,16 +279,21 @@ mod tests {
         );
     }
 
+    fn sample_wallpaper() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(r"C:\Music\wall paper.jpg")
+        } else {
+            PathBuf::from("/tmp/wall paper.jpg")
+        }
+    }
+
     #[test]
     fn hyprland_json_accepts_only_local_absolute_paths() {
-        for value in [
-            r#"{"background":{"wallpaperPath":"/tmp/wall paper.jpg"}}"#,
-            r#"{"background":{"wallpaperPath":"file:///tmp/wall%20paper.jpg"}}"#,
-        ] {
-            assert_eq!(
-                hyprland_path(value),
-                Some(PathBuf::from("/tmp/wall paper.jpg"))
-            );
+        let path = sample_wallpaper();
+        let url = reqwest::Url::from_file_path(&path).unwrap();
+        for value in [path.to_str().unwrap(), url.as_str()] {
+            let config = serde_json::json!({"background":{"wallpaperPath":value}});
+            assert_eq!(hyprland_path(&config.to_string()).as_ref(), Some(&path));
         }
         for value in [
             r#"{"background":{"wallpaperPath":"https://example.org/wall.jpg"}}"#,
@@ -302,11 +307,11 @@ mod tests {
 
     #[test]
     fn plasma_reads_only_image_wallpaper_section() {
-        let config = "[Other]\nImage=/wrong.jpg\n[Containments][4][Wallpaper][org.kde.image][General]\nImage=file:///tmp/wall%20paper.jpg\n";
-        assert_eq!(
-            plasma_path(config),
-            Some(PathBuf::from("/tmp/wall paper.jpg"))
-        );
+        let path = sample_wallpaper();
+        let url = reqwest::Url::from_file_path(&path).unwrap();
+        let config=format!("[Other]\nImage={url}\n[Containments][4][Wallpaper][org.kde.image][General]\nImage={url}\n");
+        assert_eq!(plasma_path(&config), Some(path));
+        assert!(plasma_path(&format!("[Other]\nImage={url}")).is_none());
         assert!(plasma_path("[Other]\nImage=/wrong.jpg").is_none());
     }
 }

@@ -83,6 +83,8 @@ impl ProfileLock {
 pub struct SocketPath<'a> {
     path: std::borrow::Cow<'a, Path>,
     _parent: Option<std::fs::File>,
+    #[cfg(any(target_os = "macos", test))]
+    _alias: Option<tempfile::TempDir>,
 }
 
 #[cfg(unix)]
@@ -102,11 +104,42 @@ impl<'a> SocketPath<'a> {
             return Ok(Self {
                 path: alias.into(),
                 _parent: Some(parent),
+                #[cfg(test)]
+                _alias: None,
             });
+        }
+        #[cfg(target_os = "macos")]
+        if path.as_os_str().len() >= 104 {
+            return Self::short_alias(path);
         }
         Ok(Self {
             path: path.into(),
             _parent: None,
+            #[cfg(any(target_os = "macos", test))]
+            _alias: None,
+        })
+    }
+
+    // Darwin limits sun_path to 104 bytes. Bind and connect through a
+    // short-lived directory link. The socket itself stays in the profile.
+    #[cfg(any(target_os = "macos", test))]
+    fn short_alias(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let dir = path
+            .parent()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .canonicalize()?;
+        let temp = tempfile::Builder::new()
+            .prefix("neisora-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")?;
+        let link = temp.path().join("p");
+        symlink(dir, &link)?;
+        Ok(Self {
+            path: link.join(name).into(),
+            _parent: None,
+            _alias: Some(temp),
         })
     }
     pub fn as_path(&self) -> &Path {
@@ -249,7 +282,38 @@ mod profile_lock_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    #[test]
+    fn short_alias_is_private_and_disposable() {
+        use std::os::unix::{fs::PermissionsExt, net::UnixDatagram};
+        let dir = test_dir(&"ü".repeat(60));
+        let path = dir.join("instance.sock");
+        let alias = super::SocketPath::short_alias(&path).unwrap();
+        let base = alias
+            .as_path()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            std::fs::metadata(&base).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let socket = UnixDatagram::bind(alias.as_path()).unwrap();
+        drop(alias);
+        assert!(!base.exists());
+        assert!(path.exists());
+        let next = super::SocketPath::short_alias(&path).unwrap();
+        UnixDatagram::unbound()
+            .unwrap()
+            .send_to(&[1], next.as_path())
+            .unwrap();
+        socket.set_nonblocking(true).unwrap();
+        assert_eq!(socket.recv(&mut [0; 2]).unwrap(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn long_profile_path_keeps_activation_inside_profile() {
         let dir = test_dir(&"ю".repeat(55));
