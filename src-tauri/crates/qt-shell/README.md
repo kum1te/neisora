@@ -9,10 +9,10 @@ EndeavourOS refer to earlier preview runs.
 
 ## Development after RC11
 
-The working tree includes Windows and macOS adapters. Only Linux has run
-the Qt client in this round. Rust checks for Windows GNU x64 and macOS
-arm64 skipped the native Qt build in a disposable copy. Native Qt linking,
-deployment, Google login and audio on those systems still need validation.
+GitHub Actions has built and linked the Qt client and login helper on
+Linux x64, Windows MSVC x64 and macOS arm64. The client starts with
+`--version` on all three. Desktop integration, deployment, interactive
+Google sign-in and audio hardware still need native acceptance testing.
 
 Use a native C++17 toolchain, CMake 3.21+, a shared Qt 6.10+ installation
 with Quick Controls, Multimedia and ShaderTools, Rust and matching libmpv.
@@ -39,7 +39,9 @@ arm64 builds. Each job builds with the workspace lockfile and exercises
 the native test suite. Linux also runs the offscreen layout and shutdown
 checks. Development artifacts expire after five days. The tar archives
 contain debug executables and notices. They require a matching development
-environment with Qt 6.10.3, its runtime modules and libmpv. Linux CI uses Ubuntu 26.04 to provide the volume-gain property required for smooth fades. Ubuntu 24.04 ships mpv 0.37, which lacks this property. The Windows job
+environment with Qt 6.10.3, its runtime modules and libmpv. Linux CI uses
+Ubuntu 26.04 to provide the volume-gain property required for smooth fades.
+Ubuntu 24.04 ships mpv 0.37, which lacks this property. The Windows job
 uses tools/qt-ci-windows.ps1 on the disposable runner. The workflow has
 read-only repository permissions and cannot publish releases.
 

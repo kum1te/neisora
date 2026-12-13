@@ -108,7 +108,9 @@ pub use neisora_core::platform::{
     configure_webkit_graphics as configure_graphics, safe_webkit_renderer as safe_renderer,
 };
 
-#[cfg(all(test, windows))]
+// This fixture verifies the packaged Python fallback of the Tauri client.
+// The Qt client compiles out the yt-dlp call and ships neither helper.
+#[cfg(all(test, windows, not(feature = "native-only-extractor")))]
 mod windows_tests {
     #[tokio::test]
     async fn packaged_zipapp_runs_through_private_python_and_job() {
