@@ -1,5 +1,7 @@
 # Qt Quick RC11
 
+The planned stable Qt release is **neisora 2.0.0**. Development builds retain the RC11 identity until versioning for release.
+
 The local Linux candidate is `neisora-qt 0.1.0-rc.11`. Its version is independent
 of the published Tauri 1.0.0. Check it with `neisora-qt --version` without
 opening a profile. RC11 targets CachyOS x86_64 with Qt 6.12.1. Results below for
@@ -37,7 +39,7 @@ arm64 builds. Each job builds with the workspace lockfile and exercises
 the native test suite. Linux also runs the offscreen layout and shutdown
 checks. Development artifacts expire after five days. The tar archives
 contain debug executables and notices. They require a matching development
-environment with Qt 6.11.3, its runtime modules and libmpv. The Windows job
+environment with Qt 6.10.3, its runtime modules and libmpv. The Windows job
 uses tools/qt-ci-windows.ps1 on the disposable runner. The workflow has
 read-only repository permissions and cannot publish releases.
 

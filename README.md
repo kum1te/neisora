@@ -12,7 +12,7 @@
   <strong>English</strong> · <a href="README.ru.md">Русский</a>
 </div>
 
-> **Development branch.** The [Rust and Qt Quick client](src-tauri/crates/qt-shell/README.md) is being tested on Linux, Windows and macOS. [Qt desktop builds](https://github.com/kum1te/neisora/actions/workflows/qt-dev.yml) are for development. The installation instructions below apply to the published Tauri release.
+> **Development branch · targeting 2.0.0.** The [Rust and Qt Quick client](src-tauri/crates/qt-shell/README.md) is being tested on Linux, Windows and macOS. [Qt desktop builds](https://github.com/kum1te/neisora/actions/workflows/qt-dev.yml) are for development. The installation instructions below apply to the published Tauri release.
 
 <br />
 

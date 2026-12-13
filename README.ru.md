@@ -10,7 +10,7 @@
   <a href="#что-внутри">Возможности</a> · <a href="#установка">Установка</a> · <a href="#что-дальше">Что дальше</a> · <a href="docs/SECURITY.md">Безопасность</a>
 </div>
 
-> **Ветка разработки.** [Клиент на Rust и Qt Quick](src-tauri/crates/qt-shell/README.md) проходит проверку для Linux, Windows и macOS. [Сборки Qt desktop](https://github.com/kum1te/neisora/actions/workflows/qt-dev.yml) предназначены для разработки. Инструкции по установке ниже относятся к опубликованной версии на Tauri.
+> **Ветка разработки · готовим 2.0.0.** [Клиент на Rust и Qt Quick](src-tauri/crates/qt-shell/README.md) проходит проверку для Linux, Windows и macOS. [Сборки Qt desktop](https://github.com/kum1te/neisora/actions/workflows/qt-dev.yml) предназначены для разработки. Инструкции по установке ниже относятся к опубликованной версии на Tauri.
 
 <br />
 
