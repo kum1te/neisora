@@ -31,11 +31,11 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Messages]
 english.WelcomeLabel1=Install neisora.
-english.WelcomeLabel2=Your YouTube Music picks and local collection, together in one player.%n%nSetup installs neisora for your Windows account. Playback components are included.%n%nClick Next to get started.
+english.WelcomeLabel2=Your YouTube Music picks and local collection, together in one player.%n%nSetup installs neisora for your Windows account. Playback components are included.
 english.FinishedHeadingLabel=You're all set.
 english.FinishedLabel=Sign in to YouTube Music for your recommendations, or open your local music collection.
 russian.WelcomeLabel1=Установка neisora.
-russian.WelcomeLabel2=Рекомендации YouTube Music и локальная коллекция в одном плеере.%n%nУстановщик добавит neisora для вашей учётной записи Windows. Компоненты воспроизведения уже в комплекте.%n%nНажмите «Далее», чтобы начать.
+russian.WelcomeLabel2=Рекомендации YouTube Music и локальная коллекция в одном плеере.%n%nУстановщик добавит neisora для вашей учётной записи Windows. Компоненты воспроизведения уже в комплекте.
 russian.FinishedHeadingLabel=neisora готова.
 russian.FinishedLabel=Войдите в YouTube Music, чтобы открыть свои подборки, или добавьте папку с локальной музыкой.
 

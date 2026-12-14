@@ -1000,20 +1000,29 @@ mod tests {
             }
             assert!(loaded, "libmpv did not open relayed HTTP audio: {seen_events:?}");
             assert_eq!(engine.get_property("duration"), Ok(neisora_mpv_engine::Value::Double(2.0)));
+            // Freeze the clock so a late poll cannot miss the target, and
+            // ordinary playback cannot satisfy the assertion without a seek.
+            engine.set_property_string("pause", "yes").unwrap();
+            assert_eq!(engine.get_property("pause"), Ok(neisora_mpv_engine::Value::Bool(true)));
             engine
                 .command(&["seek", "1", "absolute", "exact"])
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
+            let mut saw_seek = false;
+            let mut position = None;
             while Instant::now() < deadline {
-                if matches!(
-                    engine.get_property("time-pos"),
-                    Ok(neisora_mpv_engine::Value::Double(position)) if (0.95..=1.1).contains(&position)
-                ) {
-                    return;
+                saw_seek |= matches!(
+                    engine.wait_event(Duration::from_millis(20)),
+                    neisora_mpv_engine::Event::Seek
+                );
+                if let Ok(neisora_mpv_engine::Value::Double(value)) = engine.get_property("time-pos") {
+                    position = Some(value);
+                    if saw_seek && (0.95..=1.1).contains(&value) {
+                        return;
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(20));
             }
-            panic!("exact seek did not pass through the Rust media relay");
+            panic!("exact relay seek failed: seek event={saw_seek}, time-pos={position:?}");
         })
         .await
         .unwrap();
