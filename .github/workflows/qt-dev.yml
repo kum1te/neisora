@@ -81,19 +81,19 @@ jobs:
       - name: Check layouts and shutdown with disposable profiles
         if: runner.os == 'Linux'
         run: python3 tools/qt-exit-check.py target/debug/neisora-qt
-      - name: Build optimized tester binaries
-        run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml -p neisora-qt -p neisora-login
+      - name: Build optimized release binaries
+        run: cargo build --release --locked --features neisora-qt/stable --manifest-path src-tauri/Cargo.toml -p neisora-qt -p neisora-login
       - name: Deploy runtime and check packaged startup
-        run: python tools/qt-test-package.py
+        run: python tools/qt-package.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: neisora-test-${{ matrix.platform }}
+          name: neisora-${{ matrix.platform }}
           path: |
-            neisora-2.0-test-*.zip
-            neisora-2.0-test-*.tar.gz
-            neisora-2.0-test-*.exe
-            neisora-2.0-test-*.AppImage
-            neisora-2.0-test-*.dmg
+            neisora-2.0.0-*.zip
+            neisora-2.0.0-*.tar.gz
+            neisora-2.0.0-*.exe
+            neisora-2.0.0-*.AppImage
+            neisora-2.0.0-*.dmg
           if-no-files-found: error
           compression-level: 0
           retention-days: 14

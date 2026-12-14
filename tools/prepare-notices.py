@@ -53,7 +53,7 @@ if args.package:
 for package in sorted(packages, key=lambda p:(p['name'],p['version'])):
     if package['name'] == 'neisora': continue
     source=package.get('repository') or package.get('source') or 'Local source'
-    if package['source'] is None:source+=' (neisora security backport; see NEISORA-PATCH.md)'
+    if package['name'] == 'glib' and package['source'] is None:source+=' (neisora security backport; see NEISORA-PATCH.md)'
     add(package['name'], package['version'], package.get('license') or 'See included source license', Path(package['manifest_path']).parent,source)
     if package['name'] == 'libsqlite3-sys':
         amalgamation = Path(package['manifest_path']).parent/'sqlite3'/'sqlite3.c'
@@ -78,19 +78,6 @@ for package in sorted(packages, key=lambda p:(p['name'],p['version'])):
             if sqlite_notice:
                 notices.append(sqlite_notice+'\n')
 
-seen = set()
-for path in ([] if args.package else (root/'node_modules/.pnpm').glob('*/node_modules/*/package.json')):
-    package = json.loads(path.read_text(encoding="utf-8"))
-    key = (package.get('name'),package.get('version'))
-    if key in seen: continue
-    seen.add(key)
-    source = package.get('repository') or package.get('homepage') or 'https://www.npmjs.com/package/'+str(key[0])
-    add(key[0],key[1],package.get('license','See included source license'),path.parent,str(source))
-for path in ([] if args.package else (root/'node_modules/.pnpm').glob('*/node_modules/@*/*/package.json')):
-    package = json.loads(path.read_text(encoding="utf-8")); key=(package.get('name'),package.get('version'))
-    if key in seen: continue
-    seen.add(key)
-    add(key[0],key[1],package.get('license','See included source license'),path.parent,str(package.get('repository') or package.get('homepage') or 'https://www.npmjs.com/package/'+str(key[0])))
 ejs_assets = root/'src-tauri/crates/youtube-challenge/assets/ejs-0.8.0'
 ejs_source = 'https://github.com/yt-dlp/ejs/tree/4fb477f4af56880cfd324c48bd4294a2d2294e50'
 inventory.extend([

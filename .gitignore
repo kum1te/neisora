@@ -1,9 +1,5 @@
-node_modules
-.pnpm-store/
-dist/
 src-tauri/target/
 **/target/
-src-tauri/gen/
 __pycache__/
 artifacts/
 *.log
@@ -16,6 +12,12 @@ cookies*
 *.pem
 *.key
 .DS_Store
-src-tauri/resources/runtime
 src-tauri/resources/licenses
 release/
+
+/distribution/
+/neisora-*.AppImage
+/neisora-*.tar.gz
+/neisora-*.zip
+/neisora-*.exe
+/neisora-*.dmg

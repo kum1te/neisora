@@ -7,14 +7,12 @@ specific instructions in the directory you change.
 
 ## Project map
 
-- `src/`: Svelte 5 / TypeScript interface. `App.svelte` owns the playback/queue state.
-- `src-tauri/crates/app-core/`: Tauri-independent Rust services shared with native UI shells.
-- `src-tauri/crates/player-core/`: Tauri-independent playback owner, extractor, sleep timer, listening reporter, audio output and libmpv adapter. Native shells depend on this crate directly.
-- `src-tauri/src/`: Tauri adapters and remaining platform code. `main.rs` adapts player events to the existing Svelte contract.
-- `tools/`: regression tests, isolated production tests and packaging helpers.
-- `docs/FEATURES.md`: agreed feature scope. Release notes describe behavior at a version.
-- `main`: shared Linux and Windows implementation with platform adapters and native CI.
-  Check the actual branch and CI before assuming platform support.
+- `src-tauri/crates/qt-shell/` contains the Qt Quick UI, C++ bridge and Rust adapter. See its README for isolated checks.
+- `src-tauri/crates/app-core/` owns account, library and other shared services.
+- `src-tauri/crates/player-core/` owns playback, queue, extractor, sleep timer, reporting and audio output.
+- `src-tauri/crates/login-helper/` isolates remote sign-in from the player.
+- `tools/` contains checks and packaging scripts for Linux, Windows and macOS.
+- `docs/FEATURES.md` and the versioned changelogs cover feature scope.
 
 ## Rules that matter
 

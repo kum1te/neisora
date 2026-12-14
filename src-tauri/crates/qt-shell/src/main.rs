@@ -1043,6 +1043,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if production_profile && !capture.is_empty() {
         return Err("Проверки --capture-dir требуют отдельного preview-профиля".into());
     }
+    // Package checks and captures always use the disposable preview profile.
+    let production_profile = production_profile
+        || (cfg!(feature = "stable") && !check_package && capture.is_empty());
     let qml = qml_entry(
         &args,
         production_profile,

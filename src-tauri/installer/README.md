@@ -1,8 +1,8 @@
 # Windows installer artwork
 
-NSIS uses the committed 24-bit `sidebar.bmp` (328 × 628) on its welcome/finish
+Inno Setup uses the committed 24-bit `sidebar.bmp` (328 × 628) on its welcome/finish
 pages and `header.bmp` (300 × 114) on the other pages. These are twice the logical
-NSIS dimensions for sharper display scaling. The source is
+Inno Setup dimensions for sharper display scaling. The source is
 `tools/prepare-installer-artwork.py`, using the existing application icon.
 To regenerate on Linux, install Pillow, fontconfig and Noto Sans, then run:
 

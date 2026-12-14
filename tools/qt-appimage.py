@@ -1,4 +1,4 @@
-"""Pack an extracted Qt Linux tester bundle as a Type 2 AppImage (x86_64)."""
+"""Pack an extracted Qt Linux release bundle as a Type 2 AppImage (x86_64)."""
 import argparse
 import hashlib
 import os
@@ -22,8 +22,8 @@ def executable(path, text):
     path.chmod(0o755)
 
 
-def prepare(app, source, arch):
-    # Only use unpacked, verified tester artifacts. Keep the system GTK
+def prepare(app, source):
+    # Only use unpacked, verified release artifacts. Keep the system GTK
     # helper separate from the player's Qt and FFmpeg dependency tree.
     for name in ('lib', 'qml', 'plugins', 'licenses'):
         shutil.copytree(source / name, app / name)
@@ -40,31 +40,8 @@ def prepare(app, source, arch):
         relative = os.path.relpath(app / 'lib', item.parent)
         rpath = '$ORIGIN' if relative == '.' else '$ORIGIN/' + relative
         subprocess.run(['patchelf', '--set-rpath', rpath, item], check=True)
-    if (source / 'fallback').is_dir():
-        shutil.copytree(source / 'fallback', app / 'fallback')
-        shutil.copy2(source / 'neisora-login', app)
-    elif arch:
-        if any((source / name).read_bytes() != (arch / path).read_bytes()
-               for name, path in [('BUILD.txt', 'BUILD.txt'), ('neisora-qt', 'runtime/neisora-qt'),
-                                  ('neisora-login.bin', 'runtime/neisora-login.bin')]):
-            raise ValueError('Linux and Arch builds differ')
-        target = app / 'arch-login'
-        for folder in ('bin', 'lib', 'overlay', 'schemas'):
-            shutil.copytree(arch / 'runtime' / folder, target / folder,
-                            ignore=shutil.ignore_patterns('libQt6*', 'libmpv.so*'))
-        shutil.copy2(arch / 'runtime/neisora-login', target)
-        (target / 'neisora-login.bin').symlink_to('../neisora-login.bin')
-        shutil.copytree(arch / 'licenses', target / 'licenses')
-    if not (app / 'neisora-login').exists():
-        executable(app / 'neisora-login', '''#!/bin/sh
-set -eu
-unset LD_LIBRARY_PATH QT_PLUGIN_PATH QML_IMPORT_PATH
-base=$(dirname "$(readlink -f "$0")")
-if [ -e /etc/arch-release ] && [ -x "$base/arch-login/neisora-login" ] && [ ! -e /usr/lib/libwebkit2gtk-4.1.so.0 ]; then
-    exec "$base/arch-login/neisora-login" "$@"
-fi
-exec "$base/neisora-login.bin" "$@"
-''')
+    shutil.copytree(source / 'fallback', app / 'fallback')
+    shutil.copy2(source / 'neisora-login', app)
     executable(app / 'AppRun', '''#!/bin/sh
 set -eu
 base=$(dirname "$(readlink -f "$0")")
@@ -88,7 +65,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
     parser.add_argument('output', type=Path)
-    parser.add_argument('--arch', type=Path, help='matching extracted Arch bundle for optional WebKit')
     args = parser.parse_args()
     runtime = fetch('https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64',
                     'qt-runtime-' + COMMIT, RUNTIME)
@@ -96,7 +72,7 @@ def main():
                          'qt-license-' + COMMIT, LICENSE)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as temp:
         app = Path(temp) / 'AppDir'
-        prepare(app, args.source, args.arch)
+        prepare(app, args.source)
         shutil.copyfile(license_file, app / 'licenses/AppImage-runtime.txt')
         (app / 'licenses/AppImage-source.txt').write_text(
             f'https://github.com/AppImage/type2-runtime/tree/{COMMIT}\nSHA256 {RUNTIME}\n')

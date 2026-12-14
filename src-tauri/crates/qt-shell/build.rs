@@ -101,5 +101,4 @@ fn main() {
     {
         println!("cargo:rerun-if-changed=qml");
     }
-    println!("cargo:rerun-if-changed=../native-shell/ui/icons");
 }

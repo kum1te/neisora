@@ -1,10 +1,10 @@
 ﻿[Setup]
-AppId=local.kumite.vesper.qt.preview
-AppName=neisora 2.0 Preview
+AppId=local.kumite.vesper
+AppName=neisora
 AppVersion=2.0.0
-AppVerName=neisora 2.0 Preview {#Build}
-DefaultDirName={localappdata}\Programs\neisora-preview
-DefaultGroupName=neisora 2.0 Preview
+AppVerName=neisora 2.0.0
+DefaultDirName={localappdata}\Programs\neisora
+DefaultGroupName=neisora
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -46,7 +46,7 @@ Type: files; Name: "{app}\neisora-qt.exe"; Check: IsPreviewUpgrade
 Source: "{#Bundle}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\neisora 2.0 Preview"; Filename: "{app}\neisora.exe"; WorkingDir: "{app}"
+Name: "{autoprograms}\neisora"; Filename: "{app}\neisora.exe"; WorkingDir: "{app}"
 
 [Run]
 Filename: "{app}\neisora.exe"; Description: "{cm:LaunchProgram,neisora}"; Flags: nowait postinstall skipifsilent
