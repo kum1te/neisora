@@ -16,6 +16,8 @@ fetch_source() {
     mkdir "$prefix/licenses/$name"
     find "$name" -maxdepth 1 -type f \( -iname 'license*' -o -iname 'copying*' -o -iname 'copyright*' \) -exec cp {} "$prefix/licenses/$name/" \;
 }
+fetch_source vulkan-headers e204e0b3c19f622d197df945737f5db913d6621830999b8578d34e80a7c90585 https://codeload.github.com/KhronosGroup/Vulkan-Headers/tar.gz/refs/tags/v1.3.296
+export CPATH="$prefix/src/vulkan-headers/include"
 fetch_source dav1d ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e https://deb.debian.org/debian/pool/main/d/dav1d/dav1d_1.5.5.orig.tar.xz
 fetch_source placebo 79120e685a1836344b51b13b6a5661622486a84e4d4a35f6c8d01679a20fbc86 https://deb.debian.org/debian/pool/main/libp/libplacebo/libplacebo_7.349.0.orig.tar.gz
 fetch_source ffmpeg 4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a https://ffmpeg.org/releases/ffmpeg-8.0.4.tar.xz
