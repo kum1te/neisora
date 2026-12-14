@@ -57,8 +57,19 @@ def macos():
             CFBundleExecutable=program.name, CFBundleIdentifier='local.kumite.vesper',
             CFBundlePackageType='APPL', CFBundleVersion=os.environ['GITHUB_RUN_NUMBER'],
             CFBundleShortVersionString='2.0.0', NSHighResolutionCapable=True), f)
-    run(qt / 'bin/macdeployqt', app, f'-qmldir={qml}', f'-executable={helper}',
-        '-no-strip', '-always-overwrite')
+    # QtQuick can pull in QtSql. neisora uses bundled SQLite via Rust and
+    # does not need the commercial Mimer, ODBC or PostgreSQL client drivers.
+    drivers = qt / 'plugins/sqldrivers'
+    with tempfile.TemporaryDirectory(dir=qt) as temp:
+        hidden = Path(temp) / drivers.name
+        if drivers.exists():
+            drivers.rename(hidden)
+        try:
+            run(qt / 'bin/macdeployqt', app, f'-qmldir={qml}', f'-executable={helper}',
+                '-no-strip', '-always-overwrite')
+        finally:
+            if hidden.exists():
+                hidden.rename(drivers)
     frameworks = contents / 'Frameworks'
     # Homebrew dependencies may still reference absolute Cellar paths.
     pending = [program, helper, *contents.rglob('*.dylib')]
