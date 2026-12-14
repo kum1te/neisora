@@ -2143,6 +2143,7 @@ version = "0.1.0"
 dependencies = [
  "gio",
  "gtk",
+ "javascriptcore-rs",
  "neisora-core",
  "serde_json",
  "tao",
@@ -2179,7 +2180,7 @@ dependencies = [
 
 [[package]]
 name = "neisora-qt"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "ashpd",
  "dirs 5.0.1",

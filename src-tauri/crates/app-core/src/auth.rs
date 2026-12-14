@@ -107,6 +107,22 @@ pub fn read_firefox_youtube_cookies(home: &std::path::Path) -> Result<String, St
     selected.ok_or_else(|| "В профилях Firefox нет действующего входа YouTube Music. Сначала войди в music.youtube.com в Firefox.".into())
 }
 
+// Only fixed messages may leave the storage layer. SQLite errors may contain
+// local paths or details that should never appear in the UI.
+#[cfg(target_os = "linux")]
+fn firefox_storage_error(error: rusqlite::Error) -> String {
+    use rusqlite::ErrorCode::*;
+    match error.sqlite_error_code() {
+        Some(DatabaseBusy | DatabaseLocked) => "Хранилище cookies Firefox занято",
+        Some(PermissionDenied | CannotOpen | ReadOnly | SystemIoFailure) => {
+            "Не удалось открыть хранилище cookies Firefox"
+        }
+        Some(DatabaseCorrupt | NotADatabase) => "Не удалось прочитать cookies Firefox",
+        _ => "Не удалось проверить формат данных Firefox. Попробуй вход через Google.",
+    }
+    .to_owned()
+}
+
 #[cfg(target_os = "linux")]
 fn firefox_profile_cookies(profile: &std::path::Path) -> Result<String, String> {
     use rusqlite::{Connection, OpenFlags};
@@ -146,7 +162,7 @@ fn firefox_profile_cookies(profile: &std::path::Path) -> Result<String, String> 
                 .query_map([], |row| row.get::<_, String>(1))?
                 .collect::<Result<Vec<_>, _>>()
         })
-        .map_err(|_| "В Firefox не найдено совместимое хранилище cookies".to_owned())?
+        .map_err(firefox_storage_error)?
         .iter()
         .any(|name| name == "originAttributes");
     let scope = if has_scopes {
@@ -161,9 +177,7 @@ fn firefox_profile_cookies(profile: &std::path::Path) -> Result<String, String> 
                AND length(name) <= 512 AND length(value) <= 4096
                AND (expiry = 0 OR expiry > ?1)
              {scope} LIMIT 256");
-    let mut statement = connection
-        .prepare(&query)
-        .map_err(|_| "В Firefox не найдено совместимое хранилище cookies".to_owned())?;
+    let mut statement = connection.prepare(&query).map_err(firefox_storage_error)?;
     let rows = statement
         .query_map([now], |row| {
             Ok((
@@ -300,6 +314,28 @@ fn parse_firefox_profile_paths(config: &str) -> Vec<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn storage_errors_are_distinct_and_do_not_disclose_sqlite_details() {
+        use rusqlite::{ffi, Error};
+        for (code, expected) in [
+            (ffi::SQLITE_BUSY, "Хранилище cookies Firefox занято"),
+            (ffi::SQLITE_LOCKED, "Хранилище cookies Firefox занято"),
+            (
+                ffi::SQLITE_CANTOPEN,
+                "Не удалось открыть хранилище cookies Firefox",
+            ),
+            (ffi::SQLITE_CORRUPT, "Не удалось прочитать cookies Firefox"),
+            (
+                ffi::SQLITE_ERROR,
+                "Не удалось проверить формат данных Firefox. Попробуй вход через Google.",
+            ),
+        ] {
+            let error = Error::SqliteFailure(ffi::Error::new(code), Some("private-path".into()));
+            assert_eq!(firefox_storage_error(error), expected);
+        }
+    }
 
     #[test]
     fn login_accepts_only_https_google_and_youtube_origins() {

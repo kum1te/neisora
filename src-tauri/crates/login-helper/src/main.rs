@@ -1,6 +1,8 @@
 //! Restricted, ephemeral Google login surface. The only session export is the
 //! private stdout pipe to the native parent; remote pages have no application IPC.
 #[cfg(target_os = "linux")]
+mod surface;
+#[cfg(target_os = "linux")]
 mod linux {
     use gtk::{glib, prelude::*};
     use std::{cell::Cell, io::Write, rc::Rc, time::Duration};
@@ -25,6 +27,13 @@ mod linux {
         let view = webkit2gtk::WebView::builder().web_context(&context).build();
         if let Some(settings) = WebViewExt::settings(&view) {
             settings.set_user_agent(Some(neisora_core::api::UA));
+            // On NVIDIA Wayland use the existing safe graphics preference from
+            // the first frame, even when WebKit falls back from DMA-BUF to GL.
+            if neisora_core::platform::safe_webkit_renderer() {
+                settings.set_hardware_acceleration_policy(
+                    webkit2gtk::HardwareAccelerationPolicy::Never,
+                );
+            }
             settings.set_enable_developer_extras(false);
             settings.set_enable_write_console_messages_to_stdout(false);
         }
@@ -50,15 +59,15 @@ mod linux {
         });
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
 
-        window.set_title(
-            if std::env::var("NEISORA_LANGUAGE").as_deref() == Ok("en") {
-                "Sign in to YouTube Music — neisora"
-            } else {
-                "Вход в YouTube Music — neisora"
-            },
-        );
+        const START: &str = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com";
+        let english = std::env::var("NEISORA_LANGUAGE").as_deref() == Ok("en");
+        window.set_title(if english {
+            "Sign in to YouTube Music — neisora"
+        } else {
+            "Вход в YouTube Music — neisora"
+        });
         window.set_default_size(520, 740);
-        window.add(&view);
+        window.add(&super::surface::layout(&view, english, START));
         window.connect_delete_event(|_, _| {
             gtk::main_quit();
             glib::Propagation::Proceed
@@ -145,7 +154,7 @@ mod linux {
             }
         });
         glib::timeout_add_local_once(Duration::from_secs(600), gtk::main_quit);
-        view.load_uri("https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com");
+        view.load_uri(START);
         window.show_all();
         gtk::main();
         Ok(())

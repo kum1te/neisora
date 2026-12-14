@@ -29,7 +29,8 @@ def prepare(app, source):
         shutil.copytree(source / name, app / name)
     for name in ('BUILD.txt', 'README.txt', 'neisora-qt', 'neisora-login.bin', 'qt.conf'):
         shutil.copy2(source / name, app)
-    for name in HOST_LIBRARIES | GIO_HOST_LIBRARIES:
+    # Keep Qt's libxkbcommon-x11 and libxkbcommon from the same build.
+    for name in (HOST_LIBRARIES | GIO_HOST_LIBRARIES) - {'libxkbcommon.so.0'}:
         (app / 'lib' / name).unlink(missing_ok=True)
     for item in [app / 'neisora-qt', *app.rglob('*.so*')]:
         if not item.is_file():

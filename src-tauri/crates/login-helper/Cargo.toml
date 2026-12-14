@@ -7,6 +7,7 @@ publish = false
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "=0.18.2"
+javascriptcore-rs = "=1.1.2"
 gio = "=0.18.4"
 webkit2gtk = { version = "=2.0.2", features = ["v2_40"] }
 [dependencies]

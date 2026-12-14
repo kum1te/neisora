@@ -47,7 +47,7 @@ ScrollView {
             UiButton {objectName:"englishLanguage";text:"English";primary:Theme.english;implicitHeight:34;onClicked:backend.command("language",{code:"en"})}
         }
         Section {
-            heading:Theme.t("Аккаунт");description:Theme.t("Твои подборки, медиатека и миксы YouTube Music.");glyph:"user-round";badge:page.vm.authenticated ? Theme.t("Подключён") : Theme.t("Не подключён")
+            heading:Theme.t("Аккаунт");description:Theme.t("Твои подборки, медиатека и миксы YouTube Music.");glyph:"user-round";badge:page.vm.authenticated ? Theme.t("Вход сохранён") : Theme.t("Не подключён")
             Flow {Layout.fillWidth:true;spacing:12
                 UiButton {text:page.vm.authenticated ? Theme.t("Обновить вход") : Theme.t("Войти через Google");primary:true;icon.source:"qrc:/icons/log-in.svg";enabled:!page.vm.accountBusy;onClicked:backend.command("login",{browser:"native-login"})}
                 UiButton {text:Theme.t("Отключить аккаунт");icon.source:"qrc:/icons/log-out.svg";icon.width:15;icon.height:15;visible:!!page.vm.authenticated;enabled:!page.vm.accountBusy;onClicked:backend.command("logout")}

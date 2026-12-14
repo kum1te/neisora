@@ -12,7 +12,7 @@
 
 ## Установка
 
-**[Скачать neisora 2.0](https://github.com/kum1te/neisora/releases/tag/v2.0.0)**
+**[Скачать neisora 2.0](https://github.com/kum1te/neisora/releases/tag/v2.0.1)**
 
 В разделе **Assets** выбери один файл для своей системы. Для Linux проще всего начать с AppImage, для Windows — с установщика.
 
@@ -71,20 +71,20 @@
 <details>
 <summary><strong>Как собрать плеер из исходников</strong></summary>
 
-Для сборки нужны Rust, CMake, компилятор C++17, Qt 6.10+ и libmpv. Сначала установи [зависимости для своей системы](https://github.com/kum1te/neisora/blob/v2.0.0/src-tauri/crates/qt-shell/README.md).
+Для сборки нужны Rust, CMake, компилятор C++17, Qt 6.10+ и libmpv. Сначала установи [зависимости для своей системы](https://github.com/kum1te/neisora/blob/v2.0.1/src-tauri/crates/qt-shell/README.md).
 
 ```sh
-git clone --branch v2.0.0 https://github.com/kum1te/neisora.git
+git clone --branch v2.0.1 https://github.com/kum1te/neisora.git
 cd neisora
 cargo build --locked --manifest-path src-tauri/Cargo.toml -p neisora-qt -p neisora-login
 ```
 
-[Сборка и проверки в CI](https://github.com/kum1te/neisora/blob/v2.0.0/.github/workflows/qt-dev.yml) · [Руководство для разработчиков](https://github.com/kum1te/neisora/blob/v2.0.0/docs/AI-DEVELOPMENT.md)
+[Сборка и проверки в CI](https://github.com/kum1te/neisora/blob/v2.0.1/.github/workflows/qt-dev.yml) · [Руководство для разработчиков](https://github.com/kum1te/neisora/blob/v2.0.1/docs/AI-DEVELOPMENT.md)
 
 </details>
 
 ---
 
-[Сообщить об ошибке](https://github.com/kum1te/neisora/issues) · [Безопасность](https://github.com/kum1te/neisora/blob/v2.0.0/docs/SECURITY.md) · [GPL-3.0-only](https://github.com/kum1te/neisora/blob/v2.0.0/LICENSE)
+[Сообщить об ошибке](https://github.com/kum1te/neisora/issues) · [Безопасность](https://github.com/kum1te/neisora/blob/v2.0.1/docs/SECURITY.md) · [GPL-3.0-only](https://github.com/kum1te/neisora/blob/v2.0.1/LICENSE)
 
 <sub>neisora не связана с Google или YouTube. Проект использует неофициальные интерфейсы YouTube Music, поэтому изменения сервиса могут повлиять на работу плеера.</sub>

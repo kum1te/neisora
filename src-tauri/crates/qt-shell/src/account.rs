@@ -4,8 +4,11 @@ use super::*;
 // Only known local errors may enter presentation. Never display arbitrary
 // provider responses, SQL errors, profile paths or cookie material.
 fn login_error_message(error: &str) -> &str {
+    if error == "Хранилище cookies Firefox занято" {
+        return "Хранилище Firefox занято. Полностью закрой Firefox и повтори подключение.";
+    }
     match error {
-        "Не удалось открыть вход Google. Установи компонент neisora-login и WebKitGTK."
+        "Не удалось открыть вход Google. Установи компонент neisora-login."
         | "Не найден каталог приложения"
         | "Не удалось запустить вход Google"
         | "Не удалось создать канал входа"
@@ -20,8 +23,7 @@ fn login_error_message(error: &str) -> &str {
         | "В профилях Firefox нет действующего входа YouTube Music. Сначала войди в music.youtube.com в Firefox."
         | "В Firefox несколько профилей с входом YouTube. Используй отдельное окно Google, чтобы выбрать аккаунт."
         | "Не удалось открыть хранилище cookies Firefox"
-        | "Хранилище cookies Firefox занято"
-        | "В Firefox не найдено совместимое хранилище cookies"
+        | "Не удалось проверить формат данных Firefox. Попробуй вход через Google."
         | "Не удалось прочитать cookies Firefox"
         | "В сессии нет входа в YouTube. Сначала войди в music.youtube.com в выбранном браузере." => error,
         _ => "Не удалось подключить YouTube. Проверь вход в выбранном браузере или попробуй отдельное окно Google.",
@@ -194,4 +196,11 @@ impl Backend {
         }
         Ok(())
     }
+}
+
+#[test]
+fn busy_firefox_suggests_quitting_browser() {
+    let message = login_error_message("Хранилище cookies Firefox занято");
+    assert!(message.contains("Полностью закрой Firefox"));
+    assert!(message.contains("повтори подключение"));
 }
