@@ -108,6 +108,7 @@ def macos():
 
 
 def linux():
+    shutil.copytree(Path(os.environ['MPV_LIB_DIR']).parent / 'licenses', bundle / 'licenses/media')
     libs = bundle / 'lib'
     libs.mkdir()
     (binary / 'qt.conf').write_text('[Paths]\nPrefix=.\nPlugins=plugins\nQmlImports=qml\n')
@@ -168,7 +169,39 @@ exec "$base/neisora-qt" "$@"
     launcher.chmod(0o755)
 
 
-def check():
+def windows_installer(name):
+    compiler = Path(os.environ['ProgramFiles(x86)']) / 'Inno Setup 6/ISCC.exe'
+    run(compiler, '/Qp', f'/DBundle={bundle}', f'/DOutput={root}', f'/DName={name}',
+        '/DBuild=' + os.environ['GITHUB_SHA'][:8], root / 'tools/qt-setup.iss')
+    # Exercise the actual installer twice (upgrade) and remove only its own files.
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp) / 'Test installation'
+        args = ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART']
+        for _ in range(2):
+            run(root / (name + '-setup.exe'), *args, f'/DIR={dest}', timeout=180)
+        check(dest / program.name)
+        run(dest / 'unins000.exe', *args, timeout=120)
+        if (dest / program.name).exists() or (dest / helper.name).exists():
+            raise RuntimeError('Uninstall left application binaries behind')
+
+
+def mac_disk(name):
+    image = root / (name + '.dmg')
+    (bundle / 'Applications').symlink_to('/Applications')
+    run('hdiutil', 'create', '-volname', 'neisora', '-srcfolder', bundle,
+        '-format', 'UDZO', '-fs', 'HFS+', image)
+    run('hdiutil', 'verify', image)
+    with tempfile.TemporaryDirectory() as tmp:
+        mount = Path(tmp) / 'volume'
+        run('hdiutil', 'attach', '-readonly', '-nobrowse', '-mountpoint', mount, image)
+        try:
+            run('codesign', '--verify', '--deep', '--strict', mount / app.name)
+            check(mount / program.relative_to(bundle))
+        finally:
+            run('hdiutil', 'detach', mount)
+
+
+def check(executable=None):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(('QT_', 'QML', 'DYLD_', 'LD_LIBRARY_PATH'))}
     env['PATH'] = os.pathsep.join(p for p in env['PATH'].split(os.pathsep)
@@ -176,7 +209,9 @@ def check():
     env.update(QT_QUICK_BACKEND='software', VESPER_MPV_AO='null')
     if system == 'Linux':
         env['QT_QPA_PLATFORM'] = 'offscreen'
-    exe = program if mac or win else bundle / 'neisora'
+    exe = executable or (program if mac or win else bundle / 'neisora')
+    if exe.suffix == '.AppImage':
+        env['APPIMAGE_EXTRACT_AND_RUN'] = '1'
     with tempfile.TemporaryDirectory() as tmp:
         env.update(HOME=tmp, XDG_CONFIG_HOME=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp)
         run(exe, '--version', cwd=tmp, env=env, timeout=30)
@@ -206,11 +241,16 @@ def main():
     check()
     name = tag + '-' + os.environ['TEST_PLATFORM']
     if mac:
-        run('ditto', '-c', '-k', '--keepParent', bundle, root / (name + '.zip'))
+        mac_disk(name)
     elif win:
-        shutil.make_archive(name, 'zip', out, tag)
+        shutil.make_archive(name + '-portable', 'zip', out, tag)
+        windows_installer(name)
     else:
-        run('tar', '-czf', root / (name + '.tar.gz'), '-C', out, tag)
+        run('tar', '-czf', root / (name + '-portable.tar.gz'), '-C', out, tag)
+        image = root / (name + '.AppImage')
+        run(sys.executable, 'tools/qt-appimage.py', bundle, image,
+            env=dict(os.environ, APPIMAGE_EXTRACT_AND_RUN='1'))
+        check(image)
 
 
 if __name__ == '__main__':

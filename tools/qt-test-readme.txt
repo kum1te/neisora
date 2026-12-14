@@ -1,10 +1,10 @@
 neisora 2.0 · test build / тестовая сборка
 Extract the entire archive first. Распакуйте архив целиком.
 
-Windows 10/11 x64 — neisora-qt.exe. Для входа нужен Microsoft Edge WebView2.
-macOS Apple Silicon — neisora.app. Тестовая сборка без нотариального заверения.
-Linux x64 (Ubuntu 26.04 или актуальный Arch) — ./neisora
-Нужны системные библиотеки ALSA, PipeWire и PulseAudio (libpulse).
+Windows 10/11 x64 — setup.exe или neisora-qt.exe. Для входа нужен Microsoft Edge WebView2.
+macOS 15+ Apple Silicon — скопируйте neisora.app из DMG в Applications. Тестовая сборка без нотариального заверения.
+Linux x64 (glibc 2.35+, тестовая сборка) — ./neisora
+Для AppImage дайте файлу право на запуск. Нужны ALSA и libpulse.
 Для входа в Linux нужны системные WebKitGTK 4.1 и GTK 3.
 Профиль neisora-qt-preview сохраняется в каталоге настроек пользователя.
 Номер RC11 внутри программы пока сохранён. Код сборки смотрите в BUILD.txt.

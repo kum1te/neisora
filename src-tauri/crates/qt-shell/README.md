@@ -38,12 +38,12 @@ The Qt desktop workflow runs separate Linux x64, Windows MSVC x64 and macOS
 arm64 builds. Each job builds with the workspace lockfile and exercises
 the native test suite. Linux also runs the offscreen layout and shutdown
 checks. Optimized tester archives expire after 14 days. Unpack the
-GitHub download and then the archive inside it. Keep the directory intact.
+GitHub download. Keep portable archive contents together.
 
-- Linux x64 runs via `./neisora`. GTK 3 and WebKitGTK 4.1 are required for
+- Linux x64 provides a portable tarball and a Type 2 AppImage. GTK 3 and WebKitGTK 4.1 are required for
   the separate sign-in window. The desktop supplies graphics and audio drivers.
-- Windows x64 runs via `neisora-qt.exe`. Sign-in uses WebView2.
-- macOS arm64 runs via `neisora.app`. The app is ad-hoc signed for testing.
+- Windows x64 provides a portable ZIP and a per-user Inno Setup installer. Sign-in uses WebView2.
+- macOS 15+ arm64 provides a DMG. Drag `neisora.app` into Applications. The app is ad-hoc signed for testing.
   It has no Developer ID signature or notarization.
 
 The default preview profile is shared with earlier Qt preview builds on
@@ -52,11 +52,30 @@ account for a clean test. See BUILD.txt in each package for the exact commit.
 The packaging job checks QML startup and clean exit on a disposable runner. Real audio devices, authentication,
 OS integration and launch after browser download require manual testing.
 
-Linux CI uses
-Ubuntu 26.04 to provide the volume-gain property required for smooth fades.
-Ubuntu 24.04 ships mpv 0.37, which lacks this property. The Windows job
+Linux targets Ubuntu 22.04 as the build baseline. tools/qt-linux-media.sh builds
+mpv 0.41 and FFmpeg 8 from pinned sources to preserve volume-gain for fades. The Windows job
 uses tools/qt-ci-windows.ps1 on the disposable runner. The workflow has
 read-only repository permissions and cannot publish releases.
+
+## Rebuilding the Qt AppImage locally
+
+Use trusted, checksum-verified, extracted Linux x64 and optional Arch tester
+bundles from the same commit. The builder requires Python 3, patchelf and
+squashfs-tools with Zstd. The optional Arch input supplies a WebKitGTK fallback
+for systems with /etc/arch-release. Other distributions need system GTK 3
+and WebKitGTK 4.1 for the login window. Example from the repository root:
+
+```sh
+python3 tools/qt-appimage.py /path/to/linux-bundle release/neisora-qt.AppImage --arch /path/to/arch-bundle
+tools/qt-appimage-container.sh release/neisora-qt.AppImage /path/to/disposable-rootfs
+tools/qt-appimage-container.sh release/neisora-qt.AppImage /path/to/disposable-rootfs --playback
+```
+
+The rootless bubblewrap check expects a prepared distro tree with desktop
+libraries and fonts. It uses extraction, a disposable home, software rendering
+and null audio. Check FUSE and device output separately. The Ubuntu 26.04
+runtime in 74f29666 requires glibc 2.43. Older distributions need a rebuild
+with a lower baseline. This is a local test package, outside the Tauri workflow.
 
 ## Local Linux candidate
 
