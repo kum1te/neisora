@@ -1,6 +1,6 @@
 //! Native controls remain usable if WebKit fails to render the remote page.
+use gtk::cairo::{Format, ImageSurface, Surface};
 use gtk::prelude::*;
-use javascriptcore::ValueExt;
 use std::cell::Cell;
 use std::rc::Rc;
 use webkit2gtk::{
@@ -40,6 +40,33 @@ impl Page {
     }
 }
 
+// Inspect only the current WebKit viewport in memory. Keep no image, text or
+// navigation data. Any visible mark or unsupported surface cancels recovery.
+fn empty_viewport(surface: Surface) -> bool {
+    let Ok(image) = ImageSurface::try_from(surface) else {
+        return false;
+    };
+    let (w, h) = (image.width(), image.height());
+    if w < 32
+        || h < 32
+        || i64::from(w) * i64::from(h) > 16_777_216
+        || !matches!(image.format(), Format::ARgb32 | Format::Rgb24)
+    {
+        return false;
+    }
+    let stride = image.stride() as usize;
+    let mut empty = false;
+    let result = image.with_data(|bytes| {
+        let color = &bytes[..4];
+        empty = bytes.chunks_exact(stride).all(|row| {
+            row[..w as usize * 4]
+                .chunks_exact(4)
+                .all(|pixel| pixel == color)
+        });
+    });
+    result.is_ok() && empty
+}
+
 #[derive(Default)]
 struct Recovery {
     generation: Cell<u64>,
@@ -73,40 +100,17 @@ impl Recovery {
             if recovery.generation.get() != generation || view.is_loading() || !view.is_visible() {
                 return;
             }
-            // Only a boolean about layout crosses the isolated world boundary.
-            // Treat errors and any rendered content as reasons to leave the page alone.
-            view.evaluate_javascript(
-                r#"(() => {
-                    if (document.readyState !== 'complete' || !document.body) return false;
-                    // Empty full-height containers still occupy the entire window.
-                    // Check layout only. Never read field values or page text.
-                    const walker = document.createTreeWalker(document.body,
-                        NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
-                    const range = document.createRange();
-                    for (let i = 0; i < 2048; i++) {
-                        const node = walker.nextNode();
-                        if (!node) return true;
-                        if (node.nodeType === Node.ELEMENT_NODE) {
-                            if (node.shadowRoot || node.matches(
-                                'input:not([type=hidden]),textarea,select,button,iframe,canvas,video,img,svg,[contenteditable],[role=button]'
-                            ) && node.getClientRects().length) return false;
-                            continue;
-                        }
-                        range.selectNodeContents(node);
-                        const rect = range.getBoundingClientRect();
-                        if (rect.width > 0 && rect.height > 0) return false;
-                    }
-                    return false;
-                })()"#,
-                Some("neisora-layout"),
-                None,
+            WebViewExt::snapshot(
+                &view,
+                webkit2gtk::SnapshotRegion::Visible,
+                webkit2gtk::SnapshotOptions::empty(),
                 None::<&gio::Cancellable>,
                 move |result| {
                     let Some(view) = weak.upgrade() else { return };
                     if recovery.generation.get() != generation
                         || view.is_loading()
                         || !view.is_visible()
-                        || !result.is_ok_and(|v| v.is_boolean() && v.to_boolean())
+                        || !result.is_ok_and(empty_viewport)
                     {
                         return;
                     }
@@ -146,6 +150,7 @@ pub(super) fn layout(view: &WebView, english: bool, start: &'static str) -> gtk:
 
     let page = Rc::new(Cell::new(Page::Loading));
     let state = page.clone();
+    let state_for_uri = page.clone();
     let update = move |state: Page| {
         page.set(state);
         status.set_text(state.text(english));
@@ -164,6 +169,14 @@ pub(super) fn layout(view: &WebView, english: bool, start: &'static str) -> gtk:
             pending.check(view, start, false);
         }
         _ => (),
+    });
+    // Same-document navigation may not emit another load-finished signal.
+    let pending = recovery.clone();
+    view.connect_uri_notify(move |view| {
+        if !view.is_loading() && state_for_uri.get() == Page::Ready {
+            pending.invalidate();
+            pending.check(view, start, false);
+        }
     });
     let failed = update.clone();
     let pending = recovery.clone();
@@ -195,6 +208,23 @@ pub(super) fn layout(view: &WebView, english: bool, start: &'static str) -> gtk:
 mod tests {
     use super::*;
     #[test]
+    fn only_a_uniform_viewport_can_trigger_a_retry() {
+        for format in [Format::ARgb32, Format::Rgb24] {
+            let image = ImageSurface::create(format, 91, 73).unwrap();
+            let context = gtk::cairo::Context::new(&image).unwrap();
+            context.set_source_rgb(1.0, 1.0, 1.0);
+            context.paint().unwrap();
+            assert!(empty_viewport(image.as_ref().clone()));
+            context.set_source_rgb(0.0, 0.0, 0.0);
+            context.rectangle(90.0, 72.0, 1.0, 1.0);
+            context.fill().unwrap();
+            assert!(!empty_viewport(image.as_ref().clone()));
+        }
+        let tiny = ImageSurface::create(Format::ARgb32, 1, 1).unwrap();
+        assert!(!empty_viewport(tiny.as_ref().clone()));
+    }
+
+    #[test]
     fn finish_does_not_hide_failure() {
         assert_eq!(Page::Loading.finished(), Page::Ready);
         for page in [Page::Failed, Page::Crashed] {
@@ -210,6 +240,7 @@ mod tests {
     fn blank_document_recovers_once_and_leaves_visible_pages_alone() {
         gtk::init().unwrap();
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        window.set_default_size(520, 740);
         let view = WebView::new();
         window.add(&layout(&view, true, "data:text/html,%3Cbody%3E%3C/body%3E"));
         window.show_all();
@@ -240,7 +271,7 @@ mod tests {
         wait(3600);
         assert_eq!(starts.get(), 3, "visible form retried");
         view.load_html(
-            "<body><main style='height:100vh'><div hidden>hidden</div></main></body>",
+            "<body><main style='height:100vh'><div style='opacity:0'><button>hidden</button></div></main></body>",
             None,
         );
         wait(3800);

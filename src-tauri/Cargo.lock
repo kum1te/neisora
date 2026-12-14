@@ -2143,7 +2143,6 @@ version = "0.1.0"
 dependencies = [
  "gio",
  "gtk",
- "javascriptcore-rs",
  "neisora-core",
  "serde_json",
  "tao",
