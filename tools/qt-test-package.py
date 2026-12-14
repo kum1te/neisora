@@ -111,8 +111,11 @@ def linux():
                 target = bundle / 'plugins' / folder.name
                 target.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(plugin, target)
-    # Keep the host's display driver, C library, GLib and desktop integration.
+    # Audio libraries load distro-specific plugins, e.g. PipeWire's SPA modules.
+    # Ubuntu multiarch module directories don't exist on Arch. Fontconfig
+    # and GLib likewise need to match the host's configuration and PCRE ABI.
     host = re.compile(r'lib(c|m|dl|rt|pthread|resolv|util|anl|nss_\w+|gcc_s|stdc\+\+|'
+                      r'pipewire-0\.3|pulse|pulsecommon-[0-9.]+|asound|fontconfig|pcre2-8|'
                       r'GL\w*|OpenGL|EGL|vulkan|drm\w*|gbm|wayland-\w+|g(?:lib|io|object|module|thread)-2.0)\.so')
     owners = set()
     for item in [program, *bundle.rglob('*.so')]:
