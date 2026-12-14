@@ -31,6 +31,8 @@ fn main() {
     println!("cargo:rustc-link-lib=static=neisora-qt-ui");
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     if os == "macos" {
+        // Leave Mach-O load-command space for macdeployqt and install_name_tool.
+        println!("cargo:rustc-link-arg=-Wl,-headerpad_max_install_names");
         println!("cargo:rustc-link-lib=dylib=c++");
     } else if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         println!("cargo:rustc-link-lib=dylib=stdc++");

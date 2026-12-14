@@ -93,7 +93,7 @@ def macos():
             changes.extend(['-change', path, '@executable_path/../Frameworks/' + dest.name])
         if lib == program:
             commands = output('otool', '-l', program)
-            if 'path @executable_path/../Frameworks ' not in commands:
+            if not re.search(r'path @(executable|loader)_path/\.\./Frameworks/? ', commands):
                 changes.extend(['-add_rpath', '@executable_path/../Frameworks'])
             for path in re.findall(r'path (/Users/[^\n]+) \(offset', commands):
                 changes.extend(['-delete_rpath', path])
