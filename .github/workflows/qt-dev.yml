@@ -7,13 +7,12 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: qt-desktop-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   native:
     name: ${{ matrix.platform }}
+    concurrency:
+      group: qt-desktop-${{ github.ref }}-${{ matrix.platform }}
+      cancel-in-progress: true
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -67,6 +66,12 @@ jobs:
           modules: qtmultimedia qtshadertools
           install-deps: false
           cache: false
+      - name: Locate media libraries after Qt and Python setup
+        if: runner.os == 'Linux'
+        run: |
+          export PKG_CONFIG_PATH="$MPV_LIB_DIR/pkgconfig:$PKG_CONFIG_PATH"
+          pkg-config --modversion dav1d mpv
+          echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
       - name: Build Qt client and sign-in helper
         run: cargo build --locked --manifest-path src-tauri/Cargo.toml -p neisora-qt -p neisora-login
       - name: Verify executable
