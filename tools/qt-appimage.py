@@ -9,6 +9,7 @@ import tempfile
 
 from appimage_policy import HOST_LIBRARIES
 from runtime_download import fetch
+from qt_linux_abi import GIO_HOST_LIBRARIES
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMIT = 'fedfad51acc2860b2916a1eef32ba4a500ff31ef'
@@ -28,7 +29,7 @@ def prepare(app, source, arch):
         shutil.copytree(source / name, app / name)
     for name in ('BUILD.txt', 'README.txt', 'neisora-qt', 'neisora-login.bin', 'qt.conf'):
         shutil.copy2(source / name, app)
-    for name in HOST_LIBRARIES:
+    for name in HOST_LIBRARIES | GIO_HOST_LIBRARIES:
         (app / 'lib' / name).unlink(missing_ok=True)
     for item in [app / 'neisora-qt', *app.rglob('*.so*')]:
         if not item.is_file():

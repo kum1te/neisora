@@ -6,11 +6,11 @@ image=$(realpath "$1")
 root=$(realpath "$2")
 if test -d "$image"; then
     test -x "$image/neisora"
-    target='/opt/Portable Player'
+    target='/tmp/Portable Player'
     command="$target/neisora"
 else
     test -x "$image"
-    target=/test.AppImage
+    target=/tmp/test.AppImage
     command=$target
 fi
 test "$root" != / && test -f "$root/etc/os-release"

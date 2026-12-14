@@ -108,6 +108,8 @@ def macos():
 
 
 def linux():
+    from qt_linux_abi import GIO_HOST_LIBRARIES, verify_baseline
+
     shutil.copytree(Path(os.environ['MPV_LIB_DIR']).parent / 'licenses', bundle / 'licenses/media')
     libs = bundle / 'lib'
     libs.mkdir()
@@ -136,7 +138,7 @@ def linux():
             if not match:
                 continue
             name, path = match.groups()
-            if host.match(name) or (libs / name).exists():
+            if host.match(name) or name in GIO_HOST_LIBRARIES or (libs / name).exists():
                 continue
             shutil.copy2(path, libs / name)
             if not Path(path).is_relative_to(qt):
@@ -173,6 +175,7 @@ export QML_IMPORT_PATH="$base/qml"
 exec "$base/neisora-qt" "$@"
 ''')
     launcher.chmod(0o755)
+    verify_baseline(bundle)
 
 
 def windows_installer(name):
