@@ -42,7 +42,8 @@ build_meson placebo -Dauto_features=disabled
     make -s -j"$(nproc)"
     make -s install
 )
-build_meson mpv -Dauto_features=disabled -Dcplayer=false -Dlibmpv=true -Dlua=disabled -Dgl=disabled \
+# Keep load-scripts and ytdl available so the Rust adapter can disable both explicitly.
+build_meson mpv -Dauto_features=disabled -Dcplayer=false -Dlibmpv=true -Dlua=lua5.2 -Dgl=disabled \
     -Dpulse=enabled -Dalsa=enabled -Diconv=enabled -Dzlib=enabled
 echo "MPV_LIB_DIR=$prefix/lib" >> "$GITHUB_ENV"
 echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
