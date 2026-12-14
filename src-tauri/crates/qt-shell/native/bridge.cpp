@@ -530,7 +530,7 @@ extern "C" void neisora_qt_memory_defaults() {
 void registerVisualizer();
 static void initializeResources() { Q_INIT_RESOURCE(resources);Q_INIT_RESOURCE(visualizer_shaders); }
 
-extern "C" int neisora_qt_run(Dispatch dispatch, const char *captureDirectory, const char *qmlEntry) {
+extern "C" int neisora_qt_run(Dispatch dispatch, const char *captureDirectory, const char *qmlEntry, bool checkPackage) {
     initializeResources();
     // Match the reference CSS's antialiased text. Desktop GL otherwise chooses
     // LCD distance-field glyphs, leaving colored edges on dark/translucent UI.
@@ -766,7 +766,18 @@ extern "C" int neisora_qt_run(Dispatch dispatch, const char *captureDirectory, c
         QTimer::singleShot(86500,Qt::PreciseTimer, &app, &QCoreApplication::quit);
         }
     }
+    // A missing platform plugin can leave an error dialog open indefinitely.
+    // Require a loaded root window and a responsive event loop for packaging.
+    bool packageReady = false;
+    if (checkPackage) {
+        QTimer::singleShot(1800, &app, [&engine, &packageReady] {
+            packageReady = !engine.rootObjects().isEmpty()
+                && qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+            QCoreApplication::quit();
+        });
+    }
     int result = app.exec();
+    if (checkPackage && !packageReady) ++smokeFailures;
     {
         std::lock_guard<std::mutex> guard(bridgeMutex);
         bridge = nullptr;

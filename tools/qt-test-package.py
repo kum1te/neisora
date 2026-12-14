@@ -8,7 +8,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import zipfile
 
 root = Path.cwd()
 shell = root / 'src-tauri/crates/qt-shell'
@@ -57,10 +56,9 @@ def macos():
         plistlib.dump(dict(CFBundleName='neisora', CFBundleDisplayName='neisora',
             CFBundleExecutable=program.name, CFBundleIdentifier='local.kumite.vesper',
             CFBundlePackageType='APPL', CFBundleVersion=os.environ['GITHUB_RUN_NUMBER'],
-            CFBundleShortVersionString='2.0.0', NSHighResolutionCapable=True,
-            NSMicrophoneUsageDescription='Audio input is not used by neisora.'), f)
+            CFBundleShortVersionString='2.0.0', NSHighResolutionCapable=True), f)
     run(qt / 'bin/macdeployqt', app, f'-qmldir={qml}', f'-executable={helper}',
-        '-no-codesign', '-always-overwrite')
+        '-no-strip', '-always-overwrite')
     frameworks = contents / 'Frameworks'
     # Homebrew dependencies may still reference absolute Cellar paths.
     pending = [program, helper, *contents.rglob('*.dylib')]
@@ -82,9 +80,18 @@ def macos():
                 shutil.copy2(path, dest)
                 pending.append(dest)
             changes.extend(['-change', path, '@executable_path/../Frameworks/' + dest.name])
+        if lib == program:
+            commands = output('otool', '-l', program)
+            if 'path @executable_path/../Frameworks ' not in commands:
+                changes.extend(['-add_rpath', '@executable_path/../Frameworks'])
+            for path in re.findall(r'path (/Users/[^\n]+) \(offset', commands):
+                changes.extend(['-delete_rpath', path])
         if changes:
             lib.chmod(0o755)
             run('install_name_tool', *changes, lib)
+    for lib in sorted(seen):
+        if lib.suffix == '.dylib' or lib == helper:
+            run('codesign', '--force', '--sign', '-', lib)
     run('codesign', '--force', '--deep', '--sign', '-', app)
     run('codesign', '--verify', '--deep', '--strict', app)
 
@@ -119,17 +126,26 @@ def linux():
             shutil.copy2(path, libs / name)
             if not Path(path).is_relative_to(qt):
                 owners.add(str(Path(path).resolve()))
-    for path in sorted(owners):
-        result = subprocess.run(['dpkg-query', '-S', path], capture_output=True, text=True)
-        if result.returncode == 0:
-            package = result.stdout.split(':')[0]
-            copyright_file = Path('/usr/share/doc') / package / 'copyright'
-            if copyright_file.is_file():
-                shutil.copy2(copyright_file, bundle / 'licenses' / (package + '.txt'))
+    packages = subprocess.run(['dpkg-query', '-S', *sorted(owners)],
+                              text=True, stdout=subprocess.PIPE).stdout.splitlines()
+    for package in {line.split(':')[0] for line in packages}:
+        copyright_file = Path('/usr/share/doc') / package / 'copyright'
+        if copyright_file.is_file():
+            shutil.copy2(copyright_file, bundle / 'licenses' / (package + '.txt'))
+    # System WebKit and GTK must load their own libraries in the login process.
+    helper.rename(binary / 'neisora-login.bin')
+    helper.write_text('''#!/bin/sh
+set -eu
+unset LD_LIBRARY_PATH QT_PLUGIN_PATH QML_IMPORT_PATH
+exec "$(dirname "$(readlink -f "$0")")/neisora-login.bin" "$@"
+''')
+    helper.chmod(0o755)
     launcher = bundle / 'neisora'
     launcher.write_text('''#!/bin/sh
 set -eu
 base=$(dirname "$(readlink -f "$0")")
+case "$base" in *:*|*';'*) echo 'Move neisora to a folder without : or ;' >&2; exit 1;; esac
+unset QT_QPA_PLATFORM_PLUGIN_PATH
 export LD_LIBRARY_PATH="$base/lib"
 export QT_PLUGIN_PATH="$base/plugins"
 export QML_IMPORT_PATH="$base/qml"
@@ -143,19 +159,14 @@ def check():
            if not k.startswith(('QT_', 'QML', 'DYLD_', 'LD_LIBRARY_PATH'))}
     env['PATH'] = os.pathsep.join(p for p in env['PATH'].split(os.pathsep)
                                   if str(qt).lower() not in p.lower() and 'neisora-mpv' not in p)
-    env.update(QT_QPA_PLATFORM='offscreen', QT_QUICK_BACKEND='software', VESPER_MPV_AO='null')
+    env.update(QT_QUICK_BACKEND='software', VESPER_MPV_AO='null')
+    if system == 'Linux':
+        env['QT_QPA_PLATFORM'] = 'offscreen'
     exe = program if mac or win else bundle / 'neisora'
     with tempfile.TemporaryDirectory() as tmp:
         env.update(HOME=tmp, XDG_CONFIG_HOME=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp)
         run(exe, '--version', cwd=tmp, env=env, timeout=30)
-        with subprocess.Popen([exe], cwd=tmp, env=env) as process:
-            try:
-                code = process.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                process.terminate()
-                process.wait(timeout=10)
-            else:
-                raise RuntimeError(f'Packaged GUI exited early ({code})')
+        run(exe, '--check-package', cwd=tmp, env=env, timeout=30)
 
 
 def main():

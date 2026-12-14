@@ -45,6 +45,7 @@ extern "C" {
         callback: extern "C" fn(*const c_char, usize),
         capture: *const c_char,
         qml: *const c_char,
+        check_package: bool,
     ) -> i32;
     fn neisora_qt_level(rms: f64, peak: f64);
     fn neisora_qt_playback(
@@ -1035,6 +1036,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .cloned()
         .unwrap_or_default();
     let production_profile = args.iter().any(|arg| arg == "--production-profile");
+    let check_package = args.iter().any(|arg| arg == "--check-package");
+    if check_package && (production_profile || !capture.is_empty()) {
+        return Err("Use --check-package only with a disposable preview profile".into());
+    }
     if production_profile && !capture.is_empty() {
         return Err("Проверки --capture-dir требуют отдельного preview-профиля".into());
     }
@@ -1374,7 +1379,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _guard = runtime.enter();
         player.start();
     }
-    let result = unsafe { neisora_qt_run(dispatch, capture.as_ptr(), qml.as_ptr()) };
+    let result = unsafe { neisora_qt_run(dispatch, capture.as_ptr(), qml.as_ptr(), check_package) };
     this.login_cancel.send_replace(true);
     audio_worker.abort();
     *this.prefetch.lock().unwrap() = prefetch::Slot::default();

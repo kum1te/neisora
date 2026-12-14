@@ -37,9 +37,22 @@ because Known Folders can ignore environment overrides.
 The Qt desktop workflow runs separate Linux x64, Windows MSVC x64 and macOS
 arm64 builds. Each job builds with the workspace lockfile and exercises
 the native test suite. Linux also runs the offscreen layout and shutdown
-checks. Development artifacts expire after five days. The tar archives
-contain debug executables and notices. They require a matching development
-environment with Qt 6.10.3, its runtime modules and libmpv. Linux CI uses
+checks. Optimized tester archives expire after 14 days. Unpack the
+GitHub download and then the archive inside it. Keep the directory intact.
+
+- Linux x64 runs via `./neisora`. GTK 3 and WebKitGTK 4.1 are required for
+  the separate sign-in window. The desktop supplies graphics and audio drivers.
+- Windows x64 runs via `neisora-qt.exe`. Sign-in uses WebView2.
+- macOS arm64 runs via `neisora.app`. The app is ad-hoc signed for testing.
+  It has no Developer ID signature or notarization.
+
+The default preview profile is shared with earlier Qt preview builds on
+the same account. Close those builds before testing. Use a disposable OS
+account for a clean test. See BUILD.txt in each package for the exact commit.
+The packaging job checks QML startup and clean exit on a disposable runner. Real audio devices, authentication,
+OS integration and launch after browser download require manual testing.
+
+Linux CI uses
 Ubuntu 26.04 to provide the volume-gain property required for smooth fades.
 Ubuntu 24.04 ships mpv 0.37, which lacks this property. The Windows job
 uses tools/qt-ci-windows.ps1 on the disposable runner. The workflow has
