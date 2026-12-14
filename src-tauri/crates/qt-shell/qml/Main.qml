@@ -10,7 +10,7 @@ import QtQuick.Dialogs as NativeDialogs
 
 ApplicationWindow {
     id: window
-    title: "neisora · Qt RC11"
+    title: "neisora"
     width: 1360; height: 860
     minimumWidth: 420; minimumHeight: 440
     visible: true
@@ -311,7 +311,7 @@ ApplicationWindow {
                 selected:window.settingsOpen
                 onClicked:{if(window.queueOverlay)window.queueOpen=false;backend.command("settings")}
             }
-            T {x:14;visible:!window.small && sidebar.height>=600;text:"neisora · Qt RC11";font.pixelSize:10;color:Theme.muted;opacity:.5}
+            T {x:14;visible:!window.small && sidebar.height>=600;text:"neisora · " + (window.vm.version || "2.0");font.pixelSize:10;color:Theme.muted;opacity:.5}
         }
     }
     Rectangle {

@@ -225,7 +225,7 @@ def main():
     applications = prefix / 'share/applications'
     applications.mkdir(parents=True, exist_ok=True)
     desktop = (
-        '[Desktop Entry]\nType=Application\nName=neisora (Qt RC11)\n'
+        '[Desktop Entry]\nType=Application\nName=neisora 2.0\n'
         f'Exec="{command}"\nIcon=neisora-qt-preview\n'
         'Terminal=false\nCategories=AudioVideo;Audio;Player;\n'
         'StartupWMClass=local.kumite.vesper\nX-Neisora-Qt-Managed=true\n'
@@ -239,7 +239,7 @@ def main():
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-    print(f'Installed Qt RC11: {command} ({version})')
+    print(f'Installed neisora: {command} ({version})')
     print('The original launcher, profile and previous Qt versions are retained.')
     if args.primary:
         try:

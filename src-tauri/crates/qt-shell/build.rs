@@ -8,6 +8,19 @@ fn run(command: &mut Command) {
 }
 
 fn main() {
+    #[cfg(windows)]
+    {
+        println!("cargo:rerun-if-changed=../../icons/icon.ico");
+        tauri_winres::WindowsResource::new()
+            .set_icon("../../icons/icon.ico")
+            .set("ProductName", "neisora")
+            .set("FileDescription", "neisora")
+            .set("OriginalFilename", "neisora.exe")
+            .set("InternalName", "neisora")
+            .compile_for(&["neisora-qt"])
+            .expect("embed Windows application icon and version");
+    }
+
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("qt");
     run(Command::new("cmake")
         .args(["-S", "native", "-B"])

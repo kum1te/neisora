@@ -23,7 +23,7 @@ bundle = out / tag
 app = bundle / 'neisora.app'
 contents = app / 'Contents'
 binary = contents / 'MacOS' if mac else bundle
-program = binary / ('neisora-qt' + suffix)
+program = binary / ('neisora.exe' if win else 'neisora-qt')
 helper = binary / ('neisora-login' + suffix)
 
 
@@ -52,9 +52,19 @@ def windows():
 def macos():
     resources = contents / 'Resources'
     resources.mkdir()
+    with tempfile.TemporaryDirectory() as tmp:
+        icons = Path(tmp) / 'neisora.iconset'
+        icons.mkdir()
+        for size in (16, 32, 128, 256, 512):
+            for scale in (1, 2):
+                pixels = str(size * scale)
+                label = f'icon_{size}x{size}' + ('@2x' if scale == 2 else '')
+                run('sips', '-z', pixels, pixels, root / 'src-tauri/icons/icon.png',
+                    '--out', icons / (label + '.png'))
+        run('iconutil', '-c', 'icns', icons, '-o', resources / 'neisora.icns')
     with (contents / 'Info.plist').open('wb') as f:
         plistlib.dump(dict(CFBundleName='neisora', CFBundleDisplayName='neisora',
-            CFBundleExecutable=program.name, CFBundleIdentifier='local.kumite.vesper',
+            CFBundleIconFile='neisora.icns', CFBundleExecutable=program.name, CFBundleIdentifier='local.kumite.vesper',
             CFBundlePackageType='APPL', CFBundleVersion=os.environ['GITHUB_RUN_NUMBER'],
             CFBundleShortVersionString='2.0.0', NSHighResolutionCapable=True), f)
     # QtQuick can pull in QtSql. neisora uses bundled SQLite via Rust and
@@ -178,6 +188,23 @@ exec "$base/neisora-qt" "$@"
     verify_baseline(bundle)
 
 
+def check_windows_exe(path):
+    if path.name != 'neisora.exe' or (path.parent / 'neisora-qt.exe').exists():
+        raise RuntimeError('Unexpected Windows launcher name')
+    # Read the actual PE resources. ExtractAssociatedIcon can return a generic icon.
+    import ctypes
+    user = ctypes.WinDLL('user32')
+    extract = user.PrivateExtractIconsW
+    extract.argtypes = [ctypes.c_wchar_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint]
+    user.DestroyIcon.argtypes = [ctypes.c_void_p]
+    for size in (16, 32, 256):
+        icon = ctypes.c_void_p()
+        if extract(str(path), 0, size, size, ctypes.byref(icon), None, 1, 0) != 1 or not icon:
+            raise RuntimeError(f'Missing {size}px Windows icon in {path.name}')
+        user.DestroyIcon(icon)
+
+
 def windows_installer(name):
     compiler = Path(os.environ['ProgramFiles(x86)']) / 'Inno Setup 6/ISCC.exe'
     run(compiler, '/Qp', f'/DBundle={bundle}', f'/DOutput={root}', f'/DName={name}',
@@ -186,8 +213,12 @@ def windows_installer(name):
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp) / 'Test installation'
         args = ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART']
-        for _ in range(2):
+        for attempt in range(2):
+            if attempt == 1:
+                # Simulate the previous Preview layout before reinstalling.
+                (dest / program.name).rename(dest / "neisora-qt.exe")
             run(root / (name + '-setup.exe'), *args, f'/DIR={dest}', timeout=180)
+        check_windows_exe(dest / program.name)
         check(dest / program.name)
         run(dest / 'unins000.exe', *args, timeout=120)
         if (dest / program.name).exists() or (dest / helper.name).exists():
@@ -231,8 +262,9 @@ def main():
     if os.environ.get('GITHUB_ACTIONS') != 'true' or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
         raise RuntimeError('Use a disposable hosted runner')
     binary.mkdir(parents=True)
-    for exe in (program, helper):
-        shutil.copy2(root / 'target/release' / exe.name, exe)
+    release = root / 'target/release'
+    shutil.copy2(release / ('neisora-qt' + suffix), program)
+    shutil.copy2(release / helper.name, helper)
     if any(hook in program.read_bytes() for hook in (b'presentFixture', b'captureFixture', b'releaseFixtureGraphics')):
         raise RuntimeError('Unexpected fixture hooks')
     notices = bundle / 'licenses'
@@ -252,6 +284,7 @@ def main():
     if mac:
         mac_disk(name)
     elif win:
+        check_windows_exe(program)
         shutil.make_archive(name + '-portable', 'zip', out, tag)
         windows_installer(name)
     else:

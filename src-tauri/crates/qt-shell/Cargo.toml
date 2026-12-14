@@ -1,10 +1,13 @@
 [package]
 name = "neisora-qt"
-version = "0.1.0-rc.11"
+version = "2.0.0"
 edition = "2021"
 license = "GPL-3.0-only"
 publish = false
 build = "build.rs"
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-winres = "=0.3.6"
 
 [features]
 ui-fixtures = []

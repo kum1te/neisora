@@ -4327,7 +4327,7 @@ dependencies = [
 
 [[package]]
 name = "neisora-qt"
-version = "0.1.0-rc.11"
+version = "2.0.0"
 dependencies = [
  "ashpd",
  "dirs 5.0.1",
@@ -4336,6 +4336,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tauri-winres",
  "tokio",
  "url",
 ]

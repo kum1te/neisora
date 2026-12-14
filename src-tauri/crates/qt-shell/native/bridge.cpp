@@ -23,6 +23,7 @@
 #include <QFileInfo>
 #include <QImage>
 #include <QIcon>
+#include <QPixmap>
 #include <QClipboard>
 #include <QDesktopServices>
 #include <QFontDatabase>
@@ -544,7 +545,7 @@ extern "C" int neisora_qt_run(Dispatch dispatch, const char *captureDirectory, c
     // Qt adopts the desktop locale; libmpv requires C numeric parsing.
     std::setlocale(LC_NUMERIC, "C");
     QGuiApplication::setApplicationName("neisora-qt");
-    QGuiApplication::setWindowIcon(QIcon("qrc:/app-icon.png"));
+    QGuiApplication::setWindowIcon(QIcon(":/app-icon.png"));
     QGuiApplication::setDesktopFileName("local.kumite.vesper");
     QQuickStyle::setStyle("Basic");
     // Qt Quick uses this hint for mouse detents. Precision touchpad pixel
@@ -771,7 +772,8 @@ extern "C" int neisora_qt_run(Dispatch dispatch, const char *captureDirectory, c
     bool packageReady = false;
     if (checkPackage) {
         QTimer::singleShot(1800, &app, [&engine, &packageReady] {
-            packageReady = !engine.rootObjects().isEmpty()
+            packageReady = !QGuiApplication::windowIcon().pixmap(32, 32).isNull()
+                && !engine.rootObjects().isEmpty()
                 && qobject_cast<QQuickWindow *>(engine.rootObjects().first());
             QCoreApplication::quit();
         });
