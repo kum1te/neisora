@@ -78,10 +78,25 @@ impl Recovery {
             view.evaluate_javascript(
                 r#"(() => {
                     if (document.readyState !== 'complete' || !document.body) return false;
+                    // Empty full-height containers still occupy the entire window.
+                    // Check layout only. Never read field values or page text.
+                    const walker = document.createTreeWalker(document.body,
+                        NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
                     const range = document.createRange();
-                    range.selectNodeContents(document.body);
-                    const rect = range.getBoundingClientRect();
-                    return rect.width === 0 || rect.height === 0;
+                    for (let i = 0; i < 2048; i++) {
+                        const node = walker.nextNode();
+                        if (!node) return true;
+                        if (node.nodeType === Node.ELEMENT_NODE) {
+                            if (node.shadowRoot || node.matches(
+                                'input:not([type=hidden]),textarea,select,button,iframe,canvas,video,img,svg,[contenteditable],[role=button]'
+                            ) && node.getClientRects().length) return false;
+                            continue;
+                        }
+                        range.selectNodeContents(node);
+                        const rect = range.getBoundingClientRect();
+                        if (rect.width > 0 && rect.height > 0) return false;
+                    }
+                    return false;
                 })()"#,
                 Some("neisora-layout"),
                 None,
@@ -218,11 +233,20 @@ mod tests {
         view.load_html("<body><button>Continue</button></body>", None);
         wait(3700);
         assert_eq!(starts.get(), 2, "stale or visible document retried");
-        view.load_html("<body><div hidden>hidden</div></body>", None);
-        wait(3800);
-        assert_eq!(starts.get(), 4, "expected exactly one recovery");
+        view.load_html(
+            "<body><main style='height:100vh'><input></main></body>",
+            None,
+        );
         wait(3600);
-        assert_eq!(starts.get(), 4, "recovery loop");
+        assert_eq!(starts.get(), 3, "visible form retried");
+        view.load_html(
+            "<body><main style='height:100vh'><div hidden>hidden</div></main></body>",
+            None,
+        );
+        wait(3800);
+        assert_eq!(starts.get(), 5, "expected exactly one recovery");
+        wait(3600);
+        assert_eq!(starts.get(), 5, "recovery loop");
         window.close();
     }
 }

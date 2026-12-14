@@ -74,6 +74,11 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.output.parent) as temp:
         app = Path(temp) / 'AppDir'
         prepare(app, args.source)
+        # SquashFS uses root ownership. A private staging directory (0700)
+        # otherwise prevents the WebKit helper from traversing the mount.
+        for directory in [app, *app.rglob('*')]:
+            if not directory.is_symlink() and directory.is_dir():
+                directory.chmod(0o755)
         shutil.copyfile(license_file, app / 'licenses/AppImage-runtime.txt')
         (app / 'licenses/AppImage-source.txt').write_text(
             f'https://github.com/AppImage/type2-runtime/tree/{COMMIT}\nSHA256 {RUNTIME}\n')
