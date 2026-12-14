@@ -149,10 +149,16 @@ def linux():
             shutil.copy2(copyright_file, bundle / 'licenses' / (package + '.txt'))
     # System WebKit and GTK must load their own libraries in the login process.
     helper.rename(binary / 'neisora-login.bin')
+    run(sys.executable, 'tools/qt-login-runtime.py', binary / 'neisora-login.bin',
+        Path(os.environ['MPV_LIB_DIR']).parent / 'bin/bwrap', binary / 'fallback')
     helper.write_text('''#!/bin/sh
 set -eu
 unset LD_LIBRARY_PATH QT_PLUGIN_PATH QML_IMPORT_PATH
-exec "$(dirname "$(readlink -f "$0")")/neisora-login.bin" "$@"
+base=$(dirname "$(readlink -f "$0")")
+if ldd "$base/neisora-login.bin" 2>/dev/null | grep -q 'not found'; then
+    exec "$base/fallback/run" "$@"
+fi
+exec "$base/neisora-login.bin" "$@"
 ''')
     helper.chmod(0o755)
     launcher = bundle / 'neisora'

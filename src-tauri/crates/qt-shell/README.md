@@ -40,8 +40,8 @@ the native test suite. Linux also runs the offscreen layout and shutdown
 checks. Optimized tester archives expire after 14 days. Unpack the
 GitHub download. Keep portable archive contents together.
 
-- Linux x64 provides a portable tarball and a Type 2 AppImage. GTK 3 and WebKitGTK 4.1 are required for
-  the separate sign-in window. The desktop supplies graphics and audio drivers.
+- Linux x64 provides a portable tarball and a Type 2 AppImage. The separate login window prefers system GTK 3 and WebKitGTK 4.1.
+  The fallback requires user namespaces and OverlayFS. The desktop supplies graphics and audio drivers.
 - Windows x64 provides a portable ZIP and a per-user Inno Setup installer. Sign-in uses WebView2.
 - macOS 15+ arm64 provides a DMG. Drag `neisora.app` into Applications. The app is ad-hoc signed for testing.
   It has no Developer ID signature or notarization.
@@ -60,13 +60,12 @@ read-only repository permissions and cannot publish releases.
 ## Rebuilding the Qt AppImage locally
 
 Use trusted, checksum-verified, extracted Linux x64 and optional Arch tester
-bundles from the same commit. The builder requires Python 3, patchelf and
-squashfs-tools with Zstd. The optional Arch input supplies a WebKitGTK fallback
-for systems with /etc/arch-release. Other distributions need system GTK 3
-and WebKitGTK 4.1 for the login window. Example from the repository root:
+bundles from the same commit. Current Linux packages already carry the fallback.
+The optional Arch input is for the earlier 74f29666 package. The builder
+requires Python 3, patchelf and squashfs-tools with Zstd. From the repository root:
 
 ```sh
-python3 tools/qt-appimage.py /path/to/linux-bundle release/neisora-qt.AppImage --arch /path/to/arch-bundle
+python3 tools/qt-appimage.py /path/to/linux-bundle release/neisora-qt.AppImage
 tools/qt-appimage-container.sh release/neisora-qt.AppImage /path/to/disposable-rootfs
 tools/qt-appimage-container.sh release/neisora-qt.AppImage /path/to/disposable-rootfs --playback
 ```

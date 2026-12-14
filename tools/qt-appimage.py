@@ -39,7 +39,10 @@ def prepare(app, source, arch):
         relative = os.path.relpath(app / 'lib', item.parent)
         rpath = '$ORIGIN' if relative == '.' else '$ORIGIN/' + relative
         subprocess.run(['patchelf', '--set-rpath', rpath, item], check=True)
-    if arch:
+    if (source / 'fallback').is_dir():
+        shutil.copytree(source / 'fallback', app / 'fallback')
+        shutil.copy2(source / 'neisora-login', app)
+    elif arch:
         if any((source / name).read_bytes() != (arch / path).read_bytes()
                for name, path in [('BUILD.txt', 'BUILD.txt'), ('neisora-qt', 'runtime/neisora-qt'),
                                   ('neisora-login.bin', 'runtime/neisora-login.bin')]):
@@ -51,7 +54,8 @@ def prepare(app, source, arch):
         shutil.copy2(arch / 'runtime/neisora-login', target)
         (target / 'neisora-login.bin').symlink_to('../neisora-login.bin')
         shutil.copytree(arch / 'licenses', target / 'licenses')
-    executable(app / 'neisora-login', '''#!/bin/sh
+    if not (app / 'neisora-login').exists():
+        executable(app / 'neisora-login', '''#!/bin/sh
 set -eu
 unset LD_LIBRARY_PATH QT_PLUGIN_PATH QML_IMPORT_PATH
 base=$(dirname "$(readlink -f "$0")")
