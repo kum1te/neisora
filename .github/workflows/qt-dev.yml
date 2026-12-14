@@ -30,6 +30,9 @@ jobs:
             runner: macos-15
             arch: clang_64
     env:
+      TEST_PLATFORM: ${{ matrix.platform }}
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -72,18 +75,16 @@ jobs:
       - name: Check layouts and shutdown with disposable profiles
         if: runner.os == 'Linux'
         run: python3 tools/qt-exit-check.py target/debug/neisora-qt
-      - name: Collect development binaries
-        shell: bash
-        run: |
-          mkdir -p binaries
-          suffix=''
-          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
-          cp "target/debug/neisora-qt$suffix" "target/debug/neisora-login$suffix" binaries/
-          cp COPYRIGHT LICENSE src-tauri/crates/qt-shell/{README.md,native/fonts/Inter-OFL.txt} binaries/
-          python -c "import shutil; shutil.make_archive('neisora-${{ matrix.platform }}', 'tar', 'binaries')"
+      - name: Build optimized tester binaries
+        run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml -p neisora-qt -p neisora-login
+      - name: Deploy runtime and check packaged startup
+        run: python tools/qt-test-package.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: neisora-dev-${{ matrix.platform }}
-          path: neisora-${{ matrix.platform }}.tar
+          name: neisora-test-${{ matrix.platform }}
+          path: |
+            neisora-2.0-test-*.zip
+            neisora-2.0-test-*.tar.gz
           if-no-files-found: error
-          retention-days: 5
+          compression-level: 0
+          retention-days: 14
