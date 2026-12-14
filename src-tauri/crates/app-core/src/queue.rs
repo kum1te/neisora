@@ -1,9 +1,5 @@
-//! Framework-neutral queue transformations shared by native desktop shells.
-//!
-//! The Svelte shell remains the current queue owner during migration. Keep these
-//! operations behavior-compatible with `src/queue.ts` until the native shell
-//! takes ownership, and preserve the distinction between endpoint IDs, reported
-//! listening positions, and visible row indices.
+//! Queue transformations used by the playback service.
+//! Keep endpoint IDs, reported listening positions and visible row indices distinct.
 
 use crate::model::{Item, Queue};
 use serde_json::json;

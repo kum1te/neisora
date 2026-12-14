@@ -10,10 +10,8 @@ To regenerate on Linux, install Pillow, fontconfig and Noto Sans, then run:
 python3 tools/prepare-installer-artwork.py
 ```
 
-Normal builds need no image tools. Keep native accessible controls and Tauri's
-default installer template, DPI handling, upgrade/uninstall and integrity checks.
-Welcome/finish copy is in `appearance.nsh`; it is included by the existing hook
-before Tauri expands the MUI pages. English and Russian follow Windows' language
-(English fallback), without a separate language-selection popup.
+Normal builds use the committed images. The [Inno Setup script](../../tools/qt-setup.iss)
+defines the welcome and finish pages in English and Russian. Windows selects the
+language automatically. The Windows job tests installation, upgrade and removal.
 
 Keep generated preview executables and screenshots in ignored `artifacts/`.

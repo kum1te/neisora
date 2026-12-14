@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 from appimage_policy import HOST_LIBRARIES
+from qt_linux_abi import collect_notices
 
 
 def stage(helper, bwrap, target):
@@ -39,19 +40,7 @@ def stage(helper, bwrap, target):
             if not (libs / name).exists():
                 shutil.copy2(path, libs / name)
                 sources.add(Path(path).resolve())
-    owners = subprocess.run(['dpkg-query', '-S', *sorted(sources)], text=True,
-                            stdout=subprocess.PIPE).stdout.splitlines()
-    names = sorted({line.split(':')[0] for line in owners if ': ' in line})
-    if not names:
-        raise RuntimeError('No Ubuntu runtime owners found')
-    inventory = subprocess.check_output([
-        'dpkg-query', '-W', '-f=${binary:Package} ${Version} ${source:Package} ${source:Version}\n',
-        *names], text=True)
-    (notices / 'system-components.txt').write_text(inventory, encoding='utf-8')
-    for package in names:
-        copyright_file = Path('/usr/share/doc') / package / 'copyright'
-        if copyright_file.is_file():
-            shutil.copy2(copyright_file, notices / (package + '.txt'))
+    collect_notices(sources, notices)
     (target / 'run').write_text('''#!/bin/sh
 set -eu
 base=$(dirname "$(readlink -f "$0")")

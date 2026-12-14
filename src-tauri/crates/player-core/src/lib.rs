@@ -1,6 +1,6 @@
 //! Framework-neutral playback engine and its desktop integration seams.
 //!
-//! The Tauri and Slint shells own this service and adapt `PlayerEvents`; queue
+//! The Qt shell adapts `PlayerEvents`. Queue
 //! ownership, stream extraction, timers and libmpv lifetimes stay here.
 
 pub use neisora_core::{api, diagnostics, local_music, network, platform};

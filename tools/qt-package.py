@@ -118,7 +118,7 @@ def macos():
 
 
 def linux():
-    from qt_linux_abi import GIO_HOST_LIBRARIES, verify_baseline
+    from qt_linux_abi import GIO_HOST_LIBRARIES, collect_notices, verify_baseline
 
     shutil.copytree(Path(os.environ['MPV_LIB_DIR']).parent / 'licenses', bundle / 'licenses/media')
     libs = bundle / 'lib'
@@ -151,21 +151,11 @@ def linux():
             if host.match(name) or name in GIO_HOST_LIBRARIES or (libs / name).exists():
                 continue
             shutil.copy2(path, libs / name)
-            if not Path(path).is_relative_to(qt):
-                owners.add(str(Path(path).resolve()))
-    packages = subprocess.run(['dpkg-query', '-S', *sorted(owners)],
-                              text=True, stdout=subprocess.PIPE).stdout.splitlines()
-    names = sorted({line.split(':')[0] for line in packages if ': ' in line})
-    if not names:
-        raise RuntimeError('No Ubuntu runtime owners found')
-    inventory = subprocess.check_output([
-        'dpkg-query', '-W', '-f=${binary:Package} ${Version} ${source:Package} ${source:Version}\n',
-        *names], text=True)
-    (bundle / 'licenses' / 'system-components.txt').write_text(inventory, encoding='utf-8')
-    for package in names:
-        copyright_file = Path('/usr/share/doc') / package / 'copyright'
-        if copyright_file.is_file():
-            shutil.copy2(copyright_file, bundle / 'licenses' / (package + '.txt'))
+            source = Path(path).resolve()
+            if not source.is_relative_to(qt.resolve()) and not source.is_relative_to(
+                    Path(os.environ['MPV_LIB_DIR']).resolve()):
+                owners.add(source)
+    collect_notices(owners, bundle / 'licenses')
     # System WebKit and GTK must load their own libraries in the login process.
     helper.rename(binary / 'neisora-login.bin')
     run(sys.executable, 'tools/qt-login-runtime.py', binary / 'neisora-login.bin',
