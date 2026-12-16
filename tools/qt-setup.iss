@@ -1,8 +1,8 @@
 ﻿[Setup]
 AppId=local.kumite.vesper
 AppName=neisora
-AppVersion=2.0.1
-AppVerName=neisora 2.0.1
+AppVersion=2.0.2
+AppVerName=neisora 2.0.2
 DefaultDirName={localappdata}\Programs\neisora
 DefaultGroupName=neisora
 PrivilegesRequired=lowest

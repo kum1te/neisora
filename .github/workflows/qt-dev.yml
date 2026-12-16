@@ -92,11 +92,11 @@ jobs:
         with:
           name: neisora-${{ matrix.platform }}
           path: |
-            neisora-2.0.1-*.zip
-            neisora-2.0.1-*.tar.gz
-            neisora-2.0.1-*.exe
-            neisora-2.0.1-*.AppImage
-            neisora-2.0.1-*.dmg
+            neisora-2.0.2-*.zip
+            neisora-2.0.2-*.tar.gz
+            neisora-2.0.2-*.exe
+            neisora-2.0.2-*.AppImage
+            neisora-2.0.2-*.dmg
           if-no-files-found: error
           compression-level: 0
           retention-days: 14

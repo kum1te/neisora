@@ -17,7 +17,7 @@ win = system == 'Windows'
 mac = system == 'Darwin'
 suffix = '.exe' if win else ''
 qt = Path(os.environ['QT_ROOT_DIR'])
-tag = 'neisora-2.0.1'
+tag = 'neisora-2.0.2'
 out = root / 'distribution'
 bundle = out / tag
 app = bundle / 'neisora.app'
@@ -66,7 +66,7 @@ def macos():
         plistlib.dump(dict(CFBundleName='neisora', CFBundleDisplayName='neisora',
             CFBundleIconFile='neisora.icns', CFBundleExecutable=program.name, CFBundleIdentifier='local.kumite.vesper',
             CFBundlePackageType='APPL', CFBundleVersion=os.environ['GITHUB_RUN_NUMBER'],
-            CFBundleShortVersionString='2.0.1', NSHighResolutionCapable=True), f)
+            CFBundleShortVersionString='2.0.2', NSHighResolutionCapable=True), f)
     # QtQuick can pull in QtSql. neisora uses bundled SQLite via Rust and
     # does not need the commercial Mimer, ODBC or PostgreSQL client drivers.
     drivers = qt / 'plugins/sqldrivers'
