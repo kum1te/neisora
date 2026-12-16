@@ -1,4 +1,4 @@
-# neisora 2.0.2 · release candidate
+# neisora 2.0.2
 
 - Fixed a crash when opening Now Playing while Qt was unloading a scrolled shelf.
 - New opaque remote covers use JPEG. Transparent covers and existing PNG files remain supported. The cache prunes both formats together.

@@ -1,7 +1,8 @@
-# neisora 2.0.1 sources
+# neisora 2.0.2 sources
 
 The release includes the application source archive and a Linux component inventory.
-BUILD.txt identifies the exact Git commit. The build matrix and pinned Qt version
+The 2.0.2 packages were built from [9a0051d](https://github.com/kum1te/neisora/commit/9a0051d905462d7f5e23b1717781767a8671814c).
+The release tag adds documentation only. BUILD.txt identifies the build commit. The build matrix and pinned Qt version
 are in .github/workflows/qt-dev.yml. The client loads shared Qt and media libraries.
 The portable directories allow replacing them with compatible builds.
 
