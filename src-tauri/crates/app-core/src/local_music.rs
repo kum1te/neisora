@@ -660,7 +660,7 @@ impl LocalMusic {
                 .encode_image(&image)
                 .map_err(|e| e.to_string())?;
             std::fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
-            private_write(&target, &bytes)?;
+            crate::api::private_cache_write(&target, &bytes)?;
             // Bound generated artwork on disk independently of the music collection.
             if let Ok(entries) = std::fs::read_dir(target.parent().unwrap()) {
                 let mut files = entries

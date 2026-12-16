@@ -83,6 +83,21 @@ struct Saved {
     queue: Weak<Queue>,
     index: usize,
     fingerprint: String,
+    layout: String,
+    /// Set when the clock file overrides the selection stored in the queue file.
+    selected: Option<u64>,
+}
+
+/// Hash of a cleaned checkpoint without its selection and clock. Two
+/// checkpoints with the same layout differ only in what the small position
+/// file can carry, so moving to another track in the same window does not
+/// rewrite the whole queue.
+fn layout(raw: &str) -> Option<String> {
+    let mut data: Value = serde_json::from_str(raw).ok()?;
+    data["queue"]["selected"] = json!(0);
+    data["position"] = json!(0.0);
+    data["duration"] = json!(0.0);
+    Some(format!("{:x}", Sha1::digest(data.to_string().as_bytes())))
 }
 
 pub struct Session {
@@ -190,8 +205,13 @@ impl Session {
                     && ["position", "duration"]
                         .iter()
                         .all(|k| point[*k].as_f64().is_some_and(|v| bounded(v) == v))
+                    && (point["selected"].is_null() || point["selected"].is_u64())
                 {
                     let mut data: Value = serde_json::from_str(&raw).ok()?;
+                    if let Some(selected) = point["selected"].as_u64() {
+                        // clean() rejects an index outside the saved items.
+                        data["queue"]["selected"] = json!(selected);
+                    }
                     if let Some(map) = data.as_object_mut() {
                         for key in ["position", "duration"] {
                             map.insert(key.into(), point[key].clone());
@@ -230,11 +250,23 @@ impl Session {
             .as_ref()
             .filter(|s| s.index == index && s.queue.ptr_eq(&identity))
         {
-            let delta = json!({"fingerprint":last.fingerprint,"position":bounded(position),"duration":bounded(duration)});
-            return crate::api::private_write(&self.position_path(), delta.to_string().as_bytes());
+            return self.write_clock(&last.fingerprint, last.selected, position, duration);
         }
         let raw =
             checkpoint(queue, index, position, duration)?.ok_or("Некорректная позиция очереди")?;
+        let current = layout(&raw).ok_or("Некорректная сохранённая очередь")?;
+        // Starting a track replaces the queue allocation, so compare content.
+        if let Some(last) = saved.as_mut().filter(|s| s.layout == current) {
+            let selected = serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|data| data["queue"]["selected"].as_u64())
+                .ok_or("Некорректная позиция очереди")?;
+            self.write_clock(&last.fingerprint, Some(selected), position, duration)?;
+            last.queue = identity;
+            last.index = index;
+            last.selected = Some(selected);
+            return Ok(());
+        }
         *saved = None;
         self.invalidate()?;
         crate::api::private_write(&self.path, raw.as_bytes())?;
@@ -242,8 +274,25 @@ impl Session {
             queue: identity,
             index,
             fingerprint: format!("{:x}", Sha1::digest(raw.as_bytes())),
+            layout: current,
+            selected: None,
         });
         Ok(())
+    }
+    /// The clock may lose its latest update after a power cut; it is never
+    /// the only copy of the queue, so it does not force a flush.
+    fn write_clock(
+        &self,
+        fingerprint: &str,
+        selected: Option<u64>,
+        position: f64,
+        duration: f64,
+    ) -> Result<(), String> {
+        let mut delta = json!({"fingerprint":fingerprint,"position":bounded(position),"duration":bounded(duration)});
+        if let Some(selected) = selected {
+            delta["selected"] = json!(selected);
+        }
+        crate::api::private_cache_write(&self.position_path(), delta.to_string().as_bytes())
     }
     pub async fn save(&self, raw: Option<String>) -> Result<(), String> {
         let raw = raw.map(|s| clean(&s)).transpose()?;
@@ -372,6 +421,102 @@ mod tests {
         assert!(!store.position_path().exists());
         std::fs::remove_dir(dir).unwrap();
     }
+    fn finite(title: &str, count: usize) -> Queue {
+        serde_json::from_value(json!({
+            "title":title,
+            "items":(0..count).map(|i| item(&format!("{:011}", i), None, false)).collect::<Vec<_>>(),
+            "context":{},"selected":0,"dynamic":false
+        }))
+        .unwrap()
+    }
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "neisora-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+    #[tokio::test]
+    async fn track_change_in_a_saved_window_writes_only_the_clock() {
+        let dir = scratch("window");
+        let store = Session::new(dir.clone());
+        let queue = Arc::new(finite("Playlist", 300));
+        store.save_native(&queue, 0, 50.0, 200.0).await.unwrap();
+        let base = std::fs::read(&store.path).unwrap();
+        // Starting a track gives the queue a new allocation with the same content.
+        let next = Arc::new((*queue).clone());
+        store.save_native(&next, 2, 3.0, 180.0).await.unwrap();
+        assert_eq!(base, std::fs::read(&store.path).unwrap());
+        assert!(std::fs::metadata(store.position_path()).unwrap().len() <= 256);
+        let read = || async {
+            serde_json::from_str::<Value>(&Session::new(dir.clone()).read().await.unwrap()).unwrap()
+        };
+        let restored = read().await;
+        assert_eq!(restored["queue"]["selected"], 2);
+        assert_eq!(restored["queue"]["items"][2]["id"], "00000000002");
+        assert_eq!(restored["position"], 3.0);
+        // A later clock tick for the same track keeps the overridden selection.
+        store.save_native(&next, 2, 9.0, 180.0).await.unwrap();
+        let restored = read().await;
+        assert_eq!(restored["queue"]["selected"], 2);
+        assert_eq!(restored["position"], 9.0);
+        assert_eq!(base, std::fs::read(&store.path).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[tokio::test]
+    async fn queue_edits_and_radio_advances_rewrite_the_checkpoint() {
+        let dir = scratch("rewrite");
+        let store = Session::new(dir.clone());
+        let mut queue = Arc::new(finite("Playlist", 10));
+        store.save_native(&queue, 1, 5.0, 100.0).await.unwrap();
+        let base = std::fs::read(&store.path).unwrap();
+        Arc::make_mut(&mut queue).items.remove(5);
+        store.save_native(&queue, 1, 6.0, 100.0).await.unwrap();
+        assert_ne!(base, std::fs::read(&store.path).unwrap());
+        assert!(!store.position_path().exists());
+
+        let mut radio = finite("Radio", 4);
+        radio.dynamic = true;
+        radio.context = json!({"playlistId":"RDtest"});
+        let radio = Arc::new(radio);
+        store.save_native(&radio, 0, 1.0, 100.0).await.unwrap();
+        let base = std::fs::read(&store.path).unwrap();
+        store.save_native(&radio, 1, 0.0, 100.0).await.unwrap();
+        assert_ne!(base, std::fs::read(&store.path).unwrap());
+        assert!(!store.position_path().exists());
+        let restored: Value =
+            serde_json::from_str(&Session::new(dir.clone()).read().await.unwrap()).unwrap();
+        assert_eq!(restored["queue"]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(restored["queue"]["items"][0]["id"], "00000000001");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[tokio::test]
+    async fn invalid_clock_selection_falls_back_to_the_saved_queue() {
+        let dir = scratch("selection");
+        let store = Session::new(dir.clone());
+        let queue = Arc::new(finite("Playlist", 3));
+        store.save_native(&queue, 1, 5.0, 100.0).await.unwrap();
+        let raw = std::fs::read(&store.path).unwrap();
+        let fingerprint = format!("{:x}", Sha1::digest(&raw));
+        for selected in [json!(7), json!(-1), json!("2")] {
+            std::fs::write(
+                store.position_path(),
+                json!({"fingerprint":fingerprint,"selected":selected,"position":40.0,"duration":100.0}).to_string(),
+            )
+            .unwrap();
+            let restored: Value =
+                serde_json::from_str(&Session::new(dir.clone()).read().await.unwrap()).unwrap();
+            assert_eq!(restored["queue"]["selected"], 1);
+            assert_eq!(restored["position"], 5.0);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn strips_commands_and_tokens_and_rejects_invalid_checkpoints() {
         let raw = clean(&fixture().to_string()).unwrap();

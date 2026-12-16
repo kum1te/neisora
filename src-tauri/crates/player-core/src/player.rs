@@ -381,6 +381,9 @@ impl Player {
             "--audio-fallback-to-null=yes",
             "--cache=yes",
             "--demuxer-max-bytes=16MiB",
+            // mpv keeps up to 50 MiB of played audio by default. Long mixes
+            // would hold all of it; older seeks go back through the relay.
+            "--demuxer-max-back-bytes=8MiB",
             "--network-timeout=12",
         ])
         .arg(format!("--volume={}", self.state.lock().await.volume))
@@ -431,6 +434,7 @@ impl Player {
             ("access-references".into(), "no".into()),
             ("cache".into(), "yes".into()),
             ("demuxer-max-bytes".into(), "16MiB".into()),
+            ("demuxer-max-back-bytes".into(), "8MiB".into()),
             ("network-timeout".into(), "12".into()),
             ("volume".into(), volume),
         ];

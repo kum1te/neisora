@@ -253,6 +253,17 @@ pub struct Api {
 }
 
 pub fn private_write(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    write_private(path, data, true)
+}
+
+/// Same private, atomic replacement as `private_write`, without forcing the
+/// data to stable storage. Use it only for files that can be rebuilt or lose
+/// their latest update after a power cut: generated artwork and the playback clock.
+pub fn private_cache_write(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    write_private(path, data, false)
+}
+
+fn write_private(path: &std::path::Path, data: &[u8], durable: bool) -> Result<(), String> {
     use std::io::Write;
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
@@ -274,7 +285,9 @@ pub fn private_write(path: &std::path::Path, data: &[u8]) -> Result<(), String> 
     let mut file = options.open(&tmp).map_err(|e| e.to_string())?;
     let result = (|| {
         file.write_all(data).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
+        if durable {
+            file.sync_all().map_err(|e| e.to_string())?;
+        }
         drop(file);
         crate::platform::replace(&tmp, path).map_err(|e| e.to_string())
     })();
