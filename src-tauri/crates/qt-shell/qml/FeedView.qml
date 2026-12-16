@@ -278,7 +278,9 @@ Flickable {
                     id:slide;target:cards;property:"contentX"
                     duration:245;easing.type:Easing.OutCubic
                 }
-                onModelChanged:{slide.stop();if(model && model.length)Qt.callLater(restoreOffset)}
+                // Qt 6.10 can emit contentXChanged while replacing the delegate
+                // model. Reading ListView.model then can dereference a null model.
+                onModelChanged:{slide.stop();if(shelf.inViewport)Qt.callLater(restoreOffset)}
                 onLimitChanged:{slide.stop();if(count)Qt.callLater(restoreOffset)}
                 Connections {
                     target:feed
@@ -287,7 +289,7 @@ Flickable {
                 onMovementStarted:{slide.stop();app.dismissContextMenus()}
                 onContentXChanged:{
                     app.dismissContextMenus()
-                    if(model && model.length && moving)feed.saveOffset(shelf.sectionIndex,Math.max(0,Math.min(limit,offset))/pitch)
+                    if(moving && shelf.inViewport && count)feed.saveOffset(shelf.sectionIndex,Math.max(0,Math.min(limit,offset))/pitch)
                 }
                 delegate: ItemDelegate {
                     id: card

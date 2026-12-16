@@ -75,6 +75,9 @@ LAYOUT = """
                 return
             }
             if(phase===0) {
+                const cards=named(feed,"shelfCards-0")
+                check(cards && cards.count===24,"synthetic shelf loaded")
+                if(cards) cards.contentX=cards.originX+cards.pitch
                 window.width=sizes[index][0]
                 window.height=sizes[index][1]
                 backend.command("language",{code:index%2 ? "en" : "ru"})
@@ -134,7 +137,18 @@ def run(binary, root):
     main.write_text(template[:-1] + LAYOUT)
     isolated = dict(env, https_proxy='http://127.0.0.1:1', HTTPS_PROXY='http://127.0.0.1:1',
                     ALL_PROXY='http://127.0.0.1:1', no_proxy='', NO_PROXY='')
+    # Populate a scrollable shelf even when the disposable player has no network.
+    # Hiding this shelf at a nonzero offset used to crash Qt 6.10 in model().
+    feed = qml / 'FeedView.qml'
+    original = feed.read_text()
+    populated = original.replace('model:backend.feed', 'model:1').replace(
+        'required property var track', 'property var track:({data:{title:"Test",cards:true,'
+        'items:Array.from({length:24},(_,i)=>({title:"Song "+i,kind:"song",key:"test"+i}))}})', 1)
+    populated = populated.replace('visible:feed.hasFeed\n                width:feed.width;height:visible',
+                                  'visible:true\n                width:feed.width;height:visible')
+    feed.write_text(populated)
     layout = subprocess.run(cmd, env=isolated, capture_output=True, timeout=12)
+    feed.write_text(original)
     assert layout.returncode == 0 and b'NEISORA_LAYOUT_DONE' in layout.stderr, layout.stderr[-1200:]
     for failure in (b'NEISORA_LAYOUT_FAILURE', b'Binding loop', b'TypeError', b'ReferenceError',
                     b'items in the process of being created', b'objects in the process of being created'):
