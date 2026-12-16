@@ -870,8 +870,9 @@ mod tests {
     async fn embedded_mpv_opens_and_seeks_a_synthetic_http_audio_stream() {
         use std::f64::consts::TAU;
         let mut wav = Vec::new();
-        let sample_rate = 8_000u32;
-        let sample_count = sample_rate * 2;
+        // More than the combined 16 MiB forward and 8 MiB back buffers.
+        let sample_rate = 48_000u32;
+        let sample_count = sample_rate * 300;
         let data_length = sample_count * 2;
         wav.extend_from_slice(b"RIFF");
         wav.extend_from_slice(&(36 + data_length).to_le_bytes());
@@ -980,7 +981,10 @@ mod tests {
         assert_eq!(&bytes[..], &wav[..]);
         let relay_url = format!("http://{address}/{token}");
         tokio::task::spawn_blocking(move || {
-            let engine = neisora_mpv_engine::Engine::new(&[("ao", "null"), ("vo", "null")])
+            let engine = neisora_mpv_engine::Engine::new(&[
+                ("ao", "null"), ("vo", "null"), ("cache", "yes"),
+                ("demuxer-max-bytes", "16MiB"), ("demuxer-max-back-bytes", "8MiB"),
+            ])
                 .unwrap();
             engine
                 .command(&["loadfile", &relay_url, "replace"])
@@ -999,30 +1003,33 @@ mod tests {
                 }
             }
             assert!(loaded, "libmpv did not open relayed HTTP audio: {seen_events:?}");
-            assert_eq!(engine.get_property("duration"), Ok(neisora_mpv_engine::Value::Double(2.0)));
+            assert_eq!(engine.get_property("duration"), Ok(neisora_mpv_engine::Value::Double(300.0)));
             // Freeze the clock so a late poll cannot miss the target, and
             // ordinary playback cannot satisfy the assertion without a seek.
             engine.set_property_string("pause", "yes").unwrap();
             assert_eq!(engine.get_property("pause"), Ok(neisora_mpv_engine::Value::Bool(true)));
-            engine
-                .command(&["seek", "1", "absolute", "exact"])
-                .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let mut saw_seek = false;
-            let mut position = None;
-            while Instant::now() < deadline {
-                saw_seek |= matches!(
-                    engine.wait_event(Duration::from_millis(20)),
-                    neisora_mpv_engine::Event::Seek
-                );
-                if let Ok(neisora_mpv_engine::Value::Double(value)) = engine.get_property("time-pos") {
-                    position = Some(value);
-                    if saw_seek && (0.95..=1.1).contains(&value) {
-                        return;
+            for target in [295.0_f64, 1.0] {
+                engine
+                    .command(&["seek", &target.to_string(), "absolute", "exact"])
+                    .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut saw_seek = false;
+                let mut position = None;
+                while Instant::now() < deadline {
+                    saw_seek |= matches!(
+                        engine.wait_event(Duration::from_millis(20)),
+                        neisora_mpv_engine::Event::Seek
+                    );
+                    if let Ok(neisora_mpv_engine::Value::Double(value)) = engine.get_property("time-pos") {
+                        position = Some(value);
+                        if saw_seek && (value - target).abs() <= 0.1 {
+                            break;
+                        }
                     }
                 }
+                assert!(saw_seek && position.is_some_and(|v| (v-target).abs() <= 0.1),
+                    "exact relay seek to {target} failed: seek event={saw_seek}, time-pos={position:?}");
             }
-            panic!("exact relay seek failed: seek event={saw_seek}, time-pos={position:?}");
         })
         .await
         .unwrap();

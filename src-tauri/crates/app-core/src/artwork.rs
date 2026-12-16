@@ -169,10 +169,12 @@ fn prune_directory(directory: &Path, keep: &Path, limit: usize) {
         .collect::<Vec<_>>();
     files.sort_by_key(|(modified, _)| *modified);
     let excess = files.len().saturating_sub(limit);
-    for (_, path) in files.into_iter().take(excess) {
-        if path != keep {
-            let _ = std::fs::remove_file(path);
-        }
+    for (_, path) in files
+        .into_iter()
+        .filter(|(_, path)| path != keep)
+        .take(excess)
+    {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -270,7 +272,7 @@ mod tests {
         let left = |i: usize| paths[i].exists();
         assert!(left(0));
         assert!(!left(1) && !left(2));
-        assert!(left(3) && left(4) && left(5));
+        assert!(!left(3) && left(4) && left(5));
         assert!(dir.join("notes.txt").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }

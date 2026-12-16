@@ -1387,6 +1387,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     audio_worker.abort();
     *this.prefetch.lock().unwrap() = prefetch::Slot::default();
     let _ = runtime.block_on(this.save_checkpoint());
+    let _ = runtime.block_on(this.session.commit_selection());
     this.stats.stop();
     runtime.block_on(this.discord.shutdown());
     runtime.block_on(player.shutdown());

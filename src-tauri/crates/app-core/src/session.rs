@@ -20,6 +20,17 @@ pub fn checkpoint(
     position: f64,
     duration: f64,
 ) -> Result<Option<String>, String> {
+    checkpoint_value(queue, index, position, duration)?
+        .map(encode)
+        .transpose()
+}
+
+fn checkpoint_value(
+    queue: &Queue,
+    index: usize,
+    position: f64,
+    duration: f64,
+) -> Result<Option<Value>, String> {
     if queue.items.get(index).is_none() {
         return Ok(None);
     }
@@ -68,7 +79,7 @@ pub fn checkpoint(
         "partial": partial
     })
     .to_string();
-    clean(&raw).map(Some)
+    clean_value(&raw).map(Some)
 }
 
 fn bounded(value: f64) -> f64 {
@@ -92,12 +103,18 @@ struct Saved {
 /// checkpoints with the same layout differ only in what the small position
 /// file can carry, so moving to another track in the same window does not
 /// rewrite the whole queue.
-fn layout(raw: &str) -> Option<String> {
-    let mut data: Value = serde_json::from_str(raw).ok()?;
+fn layout(data: &mut Value) -> Option<(String, u64)> {
+    let selected = data["queue"]["selected"].as_u64()?;
+    // Hash the cleaned value directly before encoding it for disk. Avoid
+    // parsing a potentially large queue again just to mask three numbers.
+    let position = data["position"].take();
+    let duration = data["duration"].take();
     data["queue"]["selected"] = json!(0);
-    data["position"] = json!(0.0);
-    data["duration"] = json!(0.0);
-    Some(format!("{:x}", Sha1::digest(data.to_string().as_bytes())))
+    let digest = Sha1::digest(data.to_string().as_bytes());
+    data["queue"]["selected"] = json!(selected);
+    data["position"] = position;
+    data["duration"] = duration;
+    Some((format!("{digest:x}"), selected))
 }
 
 pub struct Session {
@@ -105,6 +122,10 @@ pub struct Session {
     gate: Mutex<Option<Saved>>,
 }
 fn clean(raw: &str) -> Result<String, String> {
+    encode(clean_value(raw)?)
+}
+
+fn clean_value(raw: &str) -> Result<Value, String> {
     if raw.len() > MAX_BYTES {
         return Err("Слишком большая сохранённая очередь".into());
     }
@@ -175,7 +196,12 @@ fn clean(raw: &str) -> Result<String, String> {
         .take(300)
         .collect();
     let partial = data["partial"].as_bool().unwrap_or(false);
-    let result=json!({"version":1,"queue":{"title":title,"items":cleaned,"selected":selected,"dynamic":dynamic,"shuffled":!dynamic&&queue["shuffled"].as_bool().unwrap_or(false),"context":{"restored":true,"restoredPartial":partial,"playlistId":radio_id},"continuation":null},"position":bounded("position")?,"duration":bounded("duration")?,"radioId":radio_id,"partial":partial}).to_string();
+    let result = json!({"version":1,"queue":{"title":title,"items":cleaned,"selected":selected,"dynamic":dynamic,"shuffled":!dynamic&&queue["shuffled"].as_bool().unwrap_or(false),"context":{"restored":true,"restoredPartial":partial,"playlistId":radio_id},"continuation":null},"position":bounded("position")?,"duration":bounded("duration")?,"radioId":radio_id,"partial":partial});
+    Ok(result)
+}
+
+fn encode(data: Value) -> Result<String, String> {
+    let result = data.to_string();
     if result.len() > MAX_BYTES {
         return Err("Слишком большая сохранённая очередь".into());
     }
@@ -190,6 +216,22 @@ impl Session {
     }
     pub async fn read(&self) -> Option<String> {
         let _guard = self.gate.lock().await;
+        self.read_locked()
+    }
+
+    /// Materialize the selected track once at clean shutdown for older clients.
+    pub async fn commit_selection(&self) -> Result<(), String> {
+        let mut saved = self.gate.lock().await;
+        if saved.as_ref().and_then(|s| s.selected).is_none() {
+            return Ok(());
+        }
+        let raw = self.read_locked().ok_or("Не удалось прочитать очередь")?;
+        crate::api::private_write(&self.path, raw.as_bytes())?;
+        *saved = None;
+        self.invalidate()
+    }
+
+    fn read_locked(&self) -> Option<String> {
         let size = std::fs::metadata(&self.path).ok()?.len();
         if size > MAX_BYTES as u64 {
             return None;
@@ -201,7 +243,14 @@ impl Session {
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             {
-                if point["fingerprint"] == format!("{:x}", Sha1::digest(raw.as_bytes()))
+                // 2.0.1 only understands position changes. A different key
+                // keeps it from applying a new track's time to the old track.
+                let key = if point["selected"].is_null() {
+                    "fingerprint"
+                } else {
+                    "selectionFingerprint"
+                };
+                if point[key] == format!("{:x}", Sha1::digest(raw.as_bytes()))
                     && ["position", "duration"]
                         .iter()
                         .all(|k| point[*k].as_f64().is_some_and(|v| bounded(v) == v))
@@ -210,7 +259,7 @@ impl Session {
                     let mut data: Value = serde_json::from_str(&raw).ok()?;
                     if let Some(selected) = point["selected"].as_u64() {
                         // clean() rejects an index outside the saved items.
-                        data["queue"]["selected"] = json!(selected);
+                        *data.get_mut("queue")?.get_mut("selected")? = json!(selected);
                     }
                     if let Some(map) = data.as_object_mut() {
                         for key in ["position", "duration"] {
@@ -252,21 +301,18 @@ impl Session {
         {
             return self.write_clock(&last.fingerprint, last.selected, position, duration);
         }
-        let raw =
-            checkpoint(queue, index, position, duration)?.ok_or("Некорректная позиция очереди")?;
-        let current = layout(&raw).ok_or("Некорректная сохранённая очередь")?;
+        let mut data = checkpoint_value(queue, index, position, duration)?
+            .ok_or("Некорректная позиция очереди")?;
+        let (current, selected) = layout(&mut data).ok_or("Некорректная сохранённая очередь")?;
         // Starting a track replaces the queue allocation, so compare content.
         if let Some(last) = saved.as_mut().filter(|s| s.layout == current) {
-            let selected = serde_json::from_str::<Value>(&raw)
-                .ok()
-                .and_then(|data| data["queue"]["selected"].as_u64())
-                .ok_or("Некорректная позиция очереди")?;
             self.write_clock(&last.fingerprint, Some(selected), position, duration)?;
             last.queue = identity;
             last.index = index;
             last.selected = Some(selected);
             return Ok(());
         }
+        let raw = encode(data)?;
         *saved = None;
         self.invalidate()?;
         crate::api::private_write(&self.path, raw.as_bytes())?;
@@ -288,9 +334,12 @@ impl Session {
         position: f64,
         duration: f64,
     ) -> Result<(), String> {
-        let mut delta = json!({"fingerprint":fingerprint,"position":bounded(position),"duration":bounded(duration)});
+        let mut delta = json!({"position":bounded(position),"duration":bounded(duration)});
         if let Some(selected) = selected {
             delta["selected"] = json!(selected);
+            delta["selectionFingerprint"] = json!(fingerprint);
+        } else {
+            delta["fingerprint"] = json!(fingerprint);
         }
         crate::api::private_cache_write(&self.position_path(), delta.to_string().as_bytes())
     }
@@ -466,6 +515,15 @@ mod tests {
         assert_eq!(restored["queue"]["selected"], 2);
         assert_eq!(restored["position"], 9.0);
         assert_eq!(base, std::fs::read(&store.path).unwrap());
+        let delta: Value =
+            serde_json::from_slice(&std::fs::read(store.position_path()).unwrap()).unwrap();
+        assert!(delta.get("fingerprint").is_none());
+        store.commit_selection().await.unwrap();
+        assert!(!store.position_path().exists());
+        let legacy: Value = serde_json::from_slice(&std::fs::read(&store.path).unwrap()).unwrap();
+        assert_eq!(legacy["queue"]["selected"], 2);
+        assert_eq!(legacy["position"], 9.0);
+        assert_eq!(read().await, restored);
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[tokio::test]
@@ -506,7 +564,7 @@ mod tests {
         for selected in [json!(7), json!(-1), json!("2")] {
             std::fs::write(
                 store.position_path(),
-                json!({"fingerprint":fingerprint,"selected":selected,"position":40.0,"duration":100.0}).to_string(),
+                json!({"selectionFingerprint":fingerprint,"selected":selected,"position":40.0,"duration":100.0}).to_string(),
             )
             .unwrap();
             let restored: Value =
