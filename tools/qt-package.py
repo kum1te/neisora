@@ -297,6 +297,9 @@ def main():
             extracted = Path(tmp) / 'Музыка и плейлисты'
             with zipfile.ZipFile(archive) as packed:
                 packed.extractall(extracted)
+            print('Checking standalone Unicode extraction', flush=True)
+            check(extracted / tag / program.name)
+            print('Checking isolation from external Qt environment', flush=True)
             check(extracted / tag / program.name, foreign_qt=True)
         windows_installer(name)
     else:

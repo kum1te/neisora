@@ -1,4 +1,7 @@
 #include <QGuiApplication>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
 #include <QMediaDevices>
 #include <QAudioDevice>
 #include <QCryptographicHash>
@@ -541,7 +544,29 @@ extern "C" int neisora_qt_run(Dispatch dispatch, const char *captureDirectory, c
     int argc = 1;
     char name[] = "neisora-qt";
     char *argv[] = {name, nullptr};
+#ifdef Q_OS_WIN
+    // Use Qt's own environment functions before QPA reads the CRT environment.
+    // Keep the plugin directory as UTF-16, even for non-ASCII extraction paths.
+    wchar_t exe[32768];
+    const DWORD length = GetModuleFileNameW(nullptr, exe, 32768);
+    char platformFlag[] = "-platform";
+    char platformName[] = "windows";
+    char *packagedArgs[] = {name, platformFlag, platformName, nullptr};
+    if (length && length < 32768) {
+        const auto dir = QFileInfo(QString::fromWCharArray(exe, length)).absoluteDir();
+        if (dir.exists("qt.conf")) {
+            for (const char *key : {"QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH",
+                                    "QML_IMPORT_PATH", "QML2_IMPORT_PATH"})
+                qunsetenv(key);
+            qputenv("QT_QPA_PLATFORM", "windows");
+            QCoreApplication::setLibraryPaths({dir.absolutePath()});
+            argc = 3;
+        }
+    }
+    QGuiApplication app(argc, argc == 3 ? packagedArgs : argv);
+#else
     QGuiApplication app(argc, argv);
+#endif
     // Qt adopts the desktop locale; libmpv requires C numeric parsing.
     std::setlocale(LC_NUMERIC, "C");
     QGuiApplication::setApplicationName("neisora-qt");

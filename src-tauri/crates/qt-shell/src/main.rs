@@ -1049,24 +1049,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("neisora-qt {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    // A packaged Windows build must not load a different Qt installation's
-    // platform plugin via inherited environment variables.
-    #[cfg(windows)]
-    if let Some(dir) = std::env::current_exe()?
-        .parent()
-        .filter(|dir| dir.join("qt.conf").is_file())
-    {
-        for key in [
-            "QT_PLUGIN_PATH",
-            "QT_QPA_PLATFORM_PLUGIN_PATH",
-            "QML_IMPORT_PATH",
-            "QML2_IMPORT_PATH",
-        ] {
-            std::env::remove_var(key);
-        }
-        std::env::set_var("QT_QPA_PLATFORM", "windows");
-        std::env::set_var("QT_QPA_PLATFORM_PLUGIN_PATH", dir.join("platforms"));
-    }
     // Set process-local defaults before any worker threads or Qt plugins start.
     unsafe { neisora_qt_memory_defaults() };
     let capture = args
