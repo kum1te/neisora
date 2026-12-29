@@ -1,0 +1,63 @@
+name: Report a bug
+description: The player freezes, fails to start or behaves unexpectedly.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve neisora! Check [open issues](https://github.com/kum1te/neisora/issues?q=is%3Aissue%20is%3Aopen) first. Add details to an existing report if you find a match.
+        For a new issue, describe the action and symptom in the title. For example, “Pressing Play again restarts the playlist”.
+  - type: input
+    id: version
+    attributes:
+      label: neisora version
+      description: Check the bottom of the sidebar. If the player fails to start, enter the downloaded filename.
+      placeholder: 2.0.3
+    validations:
+      required: true
+  - type: dropdown
+    id: package
+    attributes:
+      label: How did you install neisora?
+      options:
+        - Windows installer
+        - Windows ZIP
+        - Linux AppImage
+        - Linux TAR.GZ
+        - macOS DMG
+        - Built from source
+        - Other or unsure
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and version
+      placeholder: Windows 11 24H2, Ubuntu 24.04 Wayland or macOS 15.4
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce this?
+      description: Where did you start and what did you click? For intermittent problems, describe the last action and how often this happens.
+      placeholder: |
+        1. Open a playlist from the library.
+        2. Start the third track.
+        3. Press Play on the playlist cover.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened and what did you expect?
+      description: Include the error message. For audio issues, say whether they affect YouTube Music, local files or both.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics and screenshots (optional)
+      description: |
+        After the failure, open Settings → Diagnostics and save the JSON report. Review it before attaching it here. A screenshot is enough if the app fails to start.
+        **This report is public.** Hide your email and profile name. Never share cookies, sign-in codes, signed URLs, personal paths, browser data or raw system logs.

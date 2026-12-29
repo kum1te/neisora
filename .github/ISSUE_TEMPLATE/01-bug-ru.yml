@@ -1,0 +1,63 @@
+name: Сообщить об ошибке
+description: Плеер зависает, не запускается или работает неожиданно.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо, что помогаешь улучшить neisora! Проверь [открытые ошибки](https://github.com/kum1te/neisora/issues?q=is%3Aissue%20is%3Aopen). Если проблема уже есть, добавь подробности в комментарии.
+        Для новой ошибки укажи в заголовке действие и результат. Например, «При повторном нажатии Play плейлист начинается сначала».
+  - type: input
+    id: version
+    attributes:
+      label: Версия neisora
+      description: Видна внизу боковой панели. Если приложение не открывается, укажи имя скачанного файла.
+      placeholder: 2.0.3
+    validations:
+      required: true
+  - type: dropdown
+    id: package
+    attributes:
+      label: Как установлен плеер?
+      options:
+        - Windows — установщик
+        - Windows — ZIP
+        - Linux — AppImage
+        - Linux — TAR.GZ
+        - macOS — DMG
+        - Из исходников
+        - Другой способ или не знаю
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Система и версия
+      placeholder: Windows 11 24H2, Ubuntu 24.04 Wayland или macOS 15.4
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как повторить?
+      description: С какого экрана начал и что нажал? Если ошибка случайная, опиши последнее действие и как часто это бывает.
+      placeholder: |
+        1. Открываю плейлист из медиатеки.
+        2. Запускаю третий трек.
+        3. Нажимаю Play на обложке плейлиста.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Что произошло и чего ты ожидал?
+      description: Приведи текст ошибки. Если проблема со звуком, укажи, где она возникает — в YouTube Music, локальных файлах или в обоих случаях.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Диагностика и скриншоты (по желанию)
+      description: |
+        Сразу после сбоя открой «Настройки → Диагностика» и сохрани JSON. Проверь файл перед публикацией. Если плеер не запускается, хватит снимка окна ошибки.
+        **Здесь всё публично.** Скрой почту и имя профиля. Не отправляй cookies, коды входа, подписанные ссылки, личные пути, данные браузера и полные системные логи.

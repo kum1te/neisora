@@ -12,7 +12,7 @@ Start a YouTube Music mix, queue a track from your drive and open Now Playing. T
 
 ## Installation
 
-**[Download neisora 2.0.2](https://github.com/kum1te/neisora/releases/tag/v2.0.2)**
+**[Download neisora 2.0.3](https://github.com/kum1te/neisora/releases/tag/v2.0.3)**
 
 Under **Assets**, choose one file for your system. For the quickest start, use the AppImage on Linux or the installer on Windows.
 
@@ -71,21 +71,21 @@ On macOS, <kbd>⌘</kbd> + <kbd>K</kbd> also opens search.
 <details>
 <summary><strong>Build from source</strong></summary>
 
-You need Rust, CMake, a C++17 compiler, Qt 6.10+ and libmpv. Install the [dependencies for your platform](https://github.com/kum1te/neisora/blob/v2.0.2/src-tauri/crates/qt-shell/README.md) first.
+You need Rust, CMake, a C++17 compiler, Qt 6.10+ and libmpv. Install the [dependencies for your platform](https://github.com/kum1te/neisora/blob/v2.0.3/src-tauri/crates/qt-shell/README.md) first.
 
 ```sh
-git clone --branch v2.0.2 https://github.com/kum1te/neisora.git
+git clone --branch v2.0.3 https://github.com/kum1te/neisora.git
 cd neisora
 cargo build --locked --manifest-path src-tauri/Cargo.toml -p neisora-qt -p neisora-login
 ```
 
-[Build and test workflow](https://github.com/kum1te/neisora/blob/v2.0.2/.github/workflows/qt-dev.yml) · [Contributor guide](https://github.com/kum1te/neisora/blob/v2.0.2/docs/AI-DEVELOPMENT.md)
+[Build and test workflow](https://github.com/kum1te/neisora/blob/v2.0.3/.github/workflows/qt-dev.yml) · [Contributor guide](https://github.com/kum1te/neisora/blob/v2.0.3/docs/AI-DEVELOPMENT.md)
 
 </details>
 
 ---
 
-[Report a bug](https://github.com/kum1te/neisora/issues) · [Security](https://github.com/kum1te/neisora/blob/v2.0.2/docs/SECURITY.md) · [GPL-3.0-only](https://github.com/kum1te/neisora/blob/v2.0.2/LICENSE)
+[Report a bug](https://github.com/kum1te/neisora/issues/new/choose) · [Suggest a feature](https://github.com/kum1te/neisora/discussions/new?category=ideas) · [Security](https://github.com/kum1te/neisora/blob/v2.0.3/docs/SECURITY.md) · [GPL-3.0-only](https://github.com/kum1te/neisora/blob/v2.0.3/LICENSE)
 
 Thanks to [@rylaix](https://github.com/rylaix) for reducing disk writes and memory use in [2.0.2](https://github.com/kum1te/neisora/pull/1).
 

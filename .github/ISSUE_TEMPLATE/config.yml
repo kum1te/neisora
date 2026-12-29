@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Предложить функцию · Suggest a feature
+    url: https://github.com/kum1te/neisora/discussions/new?category=ideas
+    about: Расскажи, чего тебе не хватает в плеере. Share a use case and discuss possible solutions.
+  - name: Задать вопрос · Ask a question
+    url: https://github.com/kum1te/neisora/discussions/categories/q-a
+    about: Помощь с установкой и настройкой. Get help with setup or usage.
+  - name: Безопасность · Security
+    url: https://github.com/kum1te/neisora/blob/main/docs/SECURITY.md
+    about: Сообщай об уязвимостях приватно. Report vulnerabilities privately.

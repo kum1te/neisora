@@ -1,0 +1,36 @@
+title: "[Idea] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Одна идея на обсуждение · One idea per discussion**
+
+        Загляни в [Ideas](https://github.com/kum1te/neisora/discussions/categories/ideas). Если похожая идея уже есть, проголосуй за неё и расскажи о своём сценарии. Для ошибок есть [отдельная форма](https://github.com/kum1te/neisora/issues/new/choose).
+
+        Check [Ideas](https://github.com/kum1te/neisora/discussions/categories/ideas) first. Upvote a similar proposal and share your use case, or start a new discussion in English or Russian. Use the [bug form](https://github.com/kum1te/neisora/issues/new/choose) for failures.
+  - type: textarea
+    id: need
+    attributes:
+      label: Чего сейчас не хватает? · What are you trying to do?
+      description: Опиши ситуацию и что мешает. Describe when this comes up and what gets in the way.
+      placeholder: |
+        Хочу быстро вернуть трек, который случайно удалил из очереди.
+        I'd like to restore a song I accidentally removed from the queue.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Как это могло бы работать? · How could it work?
+      description: Достаточно пары предложений. A sentence or two is enough.
+      placeholder: |
+        После удаления на несколько секунд показывать кнопку «Отменить».
+        Show an Undo button for a few seconds after removal.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Детали по желанию · Optional context
+      description: Укажи платформу, обходной путь или приложи эскиз без личных данных. Include the platform, a workaround or a sketch without personal information.
