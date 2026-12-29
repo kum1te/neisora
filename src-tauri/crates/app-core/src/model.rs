@@ -613,3 +613,120 @@ mod tests {
         assert_eq!(f.sections[0].items[0].id, "abc12345678");
     }
 }
+
+/// Stay on the catalog tab. Library and upload tabs have independent rankings.
+pub fn search_feed(data: &Value, authenticated: bool) -> Feed {
+    let tab = data
+        .pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content")
+        .unwrap_or(data);
+    let mut sections = Vec::new();
+    if let Some(rows) = tab
+        .pointer("/sectionListRenderer/contents")
+        .and_then(Value::as_array)
+    {
+        // WEB_REMIX can return a ranked stream of one itemSectionRenderer
+        // per hit instead of musicShelfRenderer groups. Preserve interleaving.
+        let mut flat = false;
+        for row in rows {
+            if let Some(items) = row
+                .pointer("/itemSectionRenderer/contents")
+                .and_then(Value::as_array)
+            {
+                for child in items {
+                    if let Some(item) = parse_item(child) {
+                        if !flat {
+                            sections.push(Section {
+                                title: "Результаты".into(),
+                                subtitle: String::new(),
+                                items: vec![],
+                            });
+                            flat = true;
+                        }
+                        sections.last_mut().unwrap().items.push(item);
+                    } else {
+                        flat = false;
+                        collect_sections(child, &mut sections);
+                    }
+                }
+            } else {
+                flat = false;
+                collect_sections(row, &mut sections);
+            }
+        }
+    } else {
+        collect_sections(tab, &mut sections);
+    }
+    // Search tokens must never be passed to browse.
+    Feed {
+        sections,
+        collection: None,
+        continuation: None,
+        title: String::new(),
+        authenticated: authenticated
+            && data
+                .pointer("/responseContext/mainAppWebResponseContext/loggedOut")
+                .and_then(Value::as_bool)
+                != Some(true),
+    }
+}
+
+pub fn extend_search(feed: &mut Feed, songs: Feed) {
+    let mut seen: std::collections::HashSet<_> = feed
+        .sections
+        .iter()
+        .flat_map(|s| s.items.iter())
+        .map(|i| i.id.clone())
+        .collect();
+    let items: Vec<_> = songs
+        .sections
+        .into_iter()
+        .flat_map(|s| s.items)
+        .filter(|i| i.kind == "song" && i.id.len() == 11 && seen.insert(i.id.clone()))
+        .take(40)
+        .collect();
+    if !items.is_empty() {
+        feed.sections.push(Section {
+            title: "Ещё треки".into(),
+            subtitle: String::new(),
+            items,
+        });
+    }
+}
+
+#[test]
+fn catalog_search_preserves_top_hit_and_adds_unique_songs() {
+    let card = |id: &str| json!({"musicCardShelfRenderer":{"title":{"runs":[{"text":"Track","navigationEndpoint":{"watchEndpoint":{"videoId":id}}}]}}});
+    let tab = |id: &str| json!({"tabRenderer":{"content":card(id)}});
+    let data = json!({"contents":{"tabbedSearchResultsRenderer":{"tabs":[tab("aaaaaaaaaaa"),tab("bbbbbbbbbbb")]}}});
+    let mut result = search_feed(&data, false);
+    extend_search(
+        &mut result,
+        search_feed(&json!([card("aaaaaaaaaaa"), card("ccccccccccc")]), false),
+    );
+    assert_eq!(result.sections.len(), 2);
+    assert_eq!(result.sections[0].items[0].id, "aaaaaaaaaaa");
+    assert_eq!(result.sections[1].items[0].id, "ccccccccccc");
+}
+
+#[test]
+fn flat_music_search_keeps_server_order_and_browse_targets() {
+    let row = |endpoint: Value| {
+        json!({"itemSectionRenderer":{"contents":[{"musicResponsiveListItemRenderer":{
+            "flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Result"}]}}}],
+            "navigationEndpoint":endpoint
+        }}]}})
+    };
+    let data = json!({"sectionListRenderer":{"contents":[
+        row(json!({"watchEndpoint":{"videoId":"aaaaaaaaaaa"}})),
+        row(json!({"browseEndpoint":{"browseId":"VLPLtest","browseEndpointContextSupportedConfigs":{"browseEndpointContextMusicConfig":{"pageType":"MUSIC_PAGE_TYPE_PLAYLIST"}}}})),
+        row(json!({"watchEndpoint":{"videoId":"bbbbbbbbbbb"}}))
+    ]}});
+    let feed = search_feed(&data, false);
+    assert_eq!(feed.sections.len(), 1);
+    let results = &feed.sections[0].items;
+    assert_eq!(
+        results.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        ["aaaaaaaaaaa", "VLPLtest", "bbbbbbbbbbb"]
+    );
+    assert_eq!(results[1].kind, "playlist");
+}

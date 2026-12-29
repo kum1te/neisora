@@ -6,6 +6,17 @@ use serde_json::Value;
 #[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
 enum Command {
     Initialize,
+    BanTrack {
+        key: String,
+        #[serde(default)]
+        generation: String,
+    },
+    UnbanTrack {
+        id: String,
+    },
+    EnableBans {
+        enabled: bool,
+    },
     Discord {
         id: String,
         enabled: bool,
@@ -99,6 +110,7 @@ enum Command {
     OpenShare,
     Diagnostics,
     CopyDiagnostics,
+    ExportDiagnostics,
     ClearDiagnostics,
     DismissNotice,
     Lyrics {
@@ -415,7 +427,11 @@ pub(super) fn parse(raw: &[u8]) -> Option<(String, Value, Option<u64>)> {
             artist,
             album,
         } => [&query, &artist, &album].iter().all(|s| bounded(s, 512)),
-        Command::Play { key }
+        Command::BanTrack { key, generation } => {
+            bounded(&key, 128) && (key != "current" || generation.parse::<u64>().is_ok())
+        }
+        Command::UnbanTrack { id: key }
+        | Command::Play { key }
         | Command::Browse { key }
         | Command::PlaylistPick { key }
         | Command::PlaylistChoose { key } => bounded(&key, 128),

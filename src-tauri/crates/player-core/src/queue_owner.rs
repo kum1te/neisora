@@ -24,12 +24,14 @@ pub enum RepeatMode {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdvanceReason {
+    Unavailable,
     ExplicitSkip,
     NaturalEof,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PlayReason {
+    Unavailable,
     Selection,
     ExplicitSkip,
     NaturalEof,
@@ -851,13 +853,14 @@ fn advance_state(state: &mut State, reason: AdvanceReason, repeat: RepeatMode) -
     remember_current(state, &next_id);
     state.index = next;
     let play_reason = match reason {
+        AdvanceReason::Unavailable => PlayReason::Unavailable,
         AdvanceReason::ExplicitSkip => PlayReason::ExplicitSkip,
         AdvanceReason::NaturalEof => PlayReason::NaturalEof,
     };
     QueueAction::Play(Box::new(begin_play(
         state,
         play_reason,
-        reason == AdvanceReason::NaturalEof,
+        reason != AdvanceReason::ExplicitSkip,
         radio_skip,
     )))
 }
@@ -1331,6 +1334,24 @@ mod tests {
             .is_none());
         assert!(matches!(
             owner.advance(AdvanceReason::NaturalEof, RepeatMode::Off),
+            QueueAction::Finished
+        ));
+    }
+
+    #[test]
+    fn unavailable_never_repeats_or_sends_explicit_skip() {
+        let owner = QueueOwner::default();
+        owner
+            .replace(queue(vec![item("a", 8), item("b", 9)], 0, true, false))
+            .unwrap();
+        let QueueAction::Play(play) = owner.advance(AdvanceReason::Unavailable, RepeatMode::One)
+        else {
+            panic!()
+        };
+        assert!(play.automatic && play.radio_skip.is_none());
+        assert_eq!(play.item.id, "b");
+        assert!(matches!(
+            owner.advance(AdvanceReason::Unavailable, RepeatMode::Off),
             QueueAction::Finished
         ));
     }

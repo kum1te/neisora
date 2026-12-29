@@ -26,6 +26,7 @@ const MAX_RANGE_SPAN: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 struct Source {
+    status: std::sync::Arc<std::sync::atomic::AtomicU16>,
     url: Url,
     user_agent: String,
     headers: Vec<String>,
@@ -194,7 +195,14 @@ impl MediaRelay {
             .connect_timeout(Duration::from_secs(8))
             .read_timeout(Duration::from_secs(20))
             .pool_idle_timeout(Duration::from_secs(90))
-            .redirect(reqwest::redirect::Policy::none())
+            .referer(false)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() <= 2 && allowed_redirect(attempt.url()) {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
             .build()
             .map_err(|_| "Не удалось подготовить сетевой клиент аудиопотока")?;
         Ok(Self {
@@ -246,6 +254,28 @@ impl MediaRelay {
         Ok(format!("http://{address}/{token}"))
     }
 
+    pub(crate) async fn failure(&self, local: &str) -> Option<&'static str> {
+        let local = Url::parse(local).ok()?;
+        if !valid_local_media_url(&local) {
+            return None;
+        }
+        let sources = self.sources.lock().await;
+        let status = sources
+            .get(&local.path()[1..])?
+            .status
+            .load(std::sync::atomic::Ordering::Acquire);
+        match status {
+            1 => Some("media:network"),
+            2 => Some("media:timeout"),
+            300..=399 => Some("media:redirect"),
+            400 => Some("media:400"),
+            403 => Some("media:403"),
+            429 => Some("native_extractor:rate_limited"),
+            500..=599 => Some("media:5xx"),
+            _ => None,
+        }
+    }
+
     fn checked(url: &str, user_agent: &str, headers: &[String]) -> Result<Source, String> {
         let url = Url::parse(url).map_err(|_| "Некорректный URL аудиопотока")?;
         if !crate::player::valid_media_url(url.as_str()) || url.as_str().len() > 16 * 1024 {
@@ -291,6 +321,7 @@ impl MediaRelay {
             user_agent: user_agent.into(),
             headers: safe_headers,
             expires: Instant::now() + TOKEN_TTL,
+            status: Default::default(),
             prefix: None,
         })
     }
@@ -544,12 +575,24 @@ async fn serve(
     }
     let mut response = match tokio::time::timeout(Duration::from_secs(12), upstream.send()).await {
         Ok(Ok(response)) => response,
-        _ => return write_error(&mut socket, 502).await,
+        failure => {
+            let code = match failure {
+                Ok(Err(e)) if !e.is_timeout() => 1,
+                _ => 2,
+            };
+            source
+                .status
+                .store(code, std::sync::atomic::Ordering::Release);
+            return write_error(&mut socket, 502).await;
+        }
     };
     if !valid_upstream_url(response.url()) {
         return write_error(&mut socket, 502).await;
     }
     let status = response.status();
+    source
+        .status
+        .store(status.as_u16(), std::sync::atomic::Ordering::Release);
     if status.is_redirection() {
         return write_error(&mut socket, 502).await;
     }
@@ -608,6 +651,12 @@ async fn serve(
     Ok(())
 }
 
+fn allowed_redirect(url: &Url) -> bool {
+    url.as_str().len() <= 16384
+        && crate::player::valid_media_url(url.as_str())
+        && url.path() == "/videoplayback"
+}
+
 fn valid_upstream_url(url: &Url) -> bool {
     let secure_provider = url.scheme() == "https"
         && url
@@ -648,6 +697,22 @@ async fn write_error(socket: &mut TcpStream, status: u16) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_follow_media_redirects_to_trusted_https_hosts() {
+        for (url, allowed) in [
+            ("https://rr1.googlevideo.com/videoplayback?x=1", true),
+            ("http://rr1.googlevideo.com/videoplayback", false),
+            (
+                "https://rr1.googlevideo.com.evil.example/videoplayback",
+                false,
+            ),
+            ("https://rr1.googlevideo.com/other", false),
+            ("https://127.0.0.1/videoplayback", false),
+        ] {
+            assert_eq!(allowed_redirect(&Url::parse(url).unwrap()), allowed);
+        }
+    }
 
     #[test]
     fn request_validation_accepts_single_bounded_ranges_and_opaque_tokens() {
@@ -757,6 +822,7 @@ mod tests {
                     url: url.clone(),
                     user_agent: "test".into(),
                     headers: vec![],
+                    status: Default::default(),
                     prefix: None,
                     expires: Instant::now() + Duration::from_secs(30),
                 },
@@ -848,6 +914,7 @@ mod tests {
                 url: Url::parse(&format!("http://{upstream_address}/media")).unwrap(),
                 user_agent: "synthetic-test".into(),
                 headers: Vec::new(),
+                status: Default::default(),
                 prefix: None,
                 expires: Instant::now() + Duration::from_secs(30),
             },
@@ -959,6 +1026,7 @@ mod tests {
             url: Url::parse(&format!("http://{upstream_address}/audio.wav")).unwrap(),
             user_agent: "synthetic-test".into(),
             headers: Vec::new(),
+            status: Default::default(),
             prefix: None,
             expires: Instant::now() + Duration::from_secs(30),
         };
@@ -1035,6 +1103,51 @@ mod tests {
         .unwrap();
         let _ = stop.send(true);
         let _ = upstream_task.await;
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn relay_failure_is_scoped_to_the_failed_stream() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = upstream.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            for code in [403, 429] {
+                let (mut socket, _) = upstream.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                assert!(socket.read(&mut buf).await.unwrap() > 0);
+                socket.write_all(format!("HTTP/1.1 {code} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            }
+        });
+        let mut relay = MediaRelay::new().unwrap();
+        relay.client = client_for_test();
+        let address = relay.ensure_server().await.unwrap();
+        let mut urls = vec![];
+        for code in [403, 429] {
+            let token = random_token().unwrap();
+            relay.sources.lock().await.insert(
+                token.clone(),
+                Source {
+                    url: Url::parse(&format!("http://{origin}/audio")).unwrap(),
+                    user_agent: "test".into(),
+                    headers: vec![],
+                    prefix: None,
+                    status: Default::default(),
+                    expires: Instant::now() + Duration::from_secs(30),
+                },
+            );
+            let url = format!("http://{address}/{token}");
+            assert_eq!(
+                client_for_test().get(&url).send().await.unwrap().status(),
+                code
+            );
+            urls.push(url);
+        }
+        assert_eq!(relay.failure(&urls[0]).await, Some("media:403"));
+        assert_eq!(
+            relay.failure(&urls[1]).await,
+            Some("native_extractor:rate_limited")
+        );
+        task.await.unwrap();
         relay.shutdown().await;
     }
 

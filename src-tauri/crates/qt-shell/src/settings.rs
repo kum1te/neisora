@@ -62,6 +62,7 @@ impl Backend {
     pub(super) async fn settings_state(&self) -> Result<(), String> {
         self.appearance_state().await;
         self.local_status();
+        state(json!({"bans":*self.bans.lock().unwrap()}));
         self.actions_command("diagnostics", &json!({})).await?;
         let player = self.player.snapshot().await;
         #[cfg(target_os = "linux")]

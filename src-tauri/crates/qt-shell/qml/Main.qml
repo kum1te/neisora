@@ -333,7 +333,7 @@ ApplicationWindow {
                 id:search;objectName:"musicSearch";Accessible.name:Theme.t("Поиск музыки")
                 Layout.fillWidth:window.small;Layout.maximumWidth:window.small ? 420 : window.frosted ? 380 : 360
                 Layout.preferredWidth:window.frosted ? 380 : 360;Layout.minimumWidth:0;Layout.preferredHeight:window.frosted ? (window.mobile ? 34 : 38) : window.mobile ? 35 : 37
-                T {objectName:"searchPlaceholder";x:search.leftPadding;y:(search.height-height)/2;width:Math.max(0,search.width-search.leftPadding-search.rightPadding);text:width<195 ? Theme.t("Поиск музыки") : Theme.t("Треки, исполнители, альбомы");font:search.font;color:search.placeholderTextColor;visible:!search.text.length && !search.preeditText.length;clip:true;elide:Text.ElideRight}
+                T {objectName:"searchPlaceholder";x:search.leftPadding;y:(search.height-height)/2;width:Math.max(0,search.width-search.leftPadding-search.rightPadding);text:width<195 ? Theme.t("Поиск музыки") : Theme.t("Поиск или ссылка YouTube");font:search.font;color:search.placeholderTextColor;visible:!search.text.length && !search.preeditText.length;clip:true;elide:Text.ElideRight}
                 font.family:Theme.fontFamily;font.pixelSize:window.compact ? 11 : 12
                 color:Theme.text;placeholderTextColor:window.frosted ? Theme.muted : "#656672"
                 leftPadding:window.compact ? 33 : 41;rightPadding:searchClear.visible ? 36 : window.mobile ? (window.compact ? 10 : 13) : 44;selectByMouse:true;selectionColor:Theme.accent

@@ -19,10 +19,11 @@ with tempfile.TemporaryDirectory(prefix='neisora-listening-https-') as temporary
     root.chmod(0o700)
     subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
                     '-keyout', str(root/'key.pem'), '-out', str(root/'cert.pem'),
-                    '-subj', '/CN=music.youtube.com', '-addext', 'subjectAltName=DNS:music.youtube.com',
+                    '-subj', '/CN=music.youtube.com', '-addext', 'subjectAltName=DNS:music.youtube.com,DNS:www.youtube.com',
                     '-addext', 'basicConstraints=critical,CA:FALSE', '-days', '1'],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
     (root/'key.pem').chmod(0o600)
+    playback_fixture = False
     records = []
     (root/'requests.json').write_text('[]')
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -38,8 +39,18 @@ with tempfile.TemporaryDirectory(prefix='neisora-listening-https-') as temporary
             return url
         def do_GET(self):
             url = self.record()
-            if url.path == '/':
-                data = b'ytcfg.set({"STS":20123,"INNERTUBE_CONTEXT":{"client":{"clientName":"WEB_REMIX","clientVersion":"1.fixture"}}});'
+            if url.path == '/s/player/fixture/base.js':
+                assert not self.headers.get('Cookie') and not self.headers.get('Authorization')
+                data = b'var config = {signatureTimestamp: 20234};'
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            elif url.path == '/':
+                if playback_fixture:
+                    data = b'ytcfg.set({"PLAYER_JS_URL":"/s/player/fixture/base.js","INNERTUBE_CONTEXT":{"client":{"clientName":"WEB_REMIX","clientVersion":"1.fixture","browserName":"Chrome","platform":"DESKTOP"}}});'
+                else:
+                    data = b'ytcfg.set({"STS":20123,"INNERTUBE_CONTEXT":{"client":{"clientName":"WEB_REMIX","clientVersion":"1.fixture"}}});'
                 self.send_response(200)
                 self.send_header('Content-Length', str(len(data)))
                 self.end_headers()
@@ -56,13 +67,39 @@ with tempfile.TemporaryDirectory(prefix='neisora-listening-https-') as temporary
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             self.record(body)
-            assert body['videoId'] == 'abcdefghijk'
+            if playback_fixture:
+                client = body['context']['client']
+                assert body['videoId'] == 'abcdefghijk'
+                assert body['playbackContext']['contentPlaybackContext']['signatureTimestamp'] == 20234
+                if self.headers['Host'] == 'www.youtube.com':
+                    assert not self.headers.get('Cookie') and not self.headers.get('Authorization')
+                    assert client['clientName'] == 'VISIONOS'
+                else:
+                    assert self.headers['Host'] == 'music.youtube.com' and records[-1]['authenticated']
+                response = {'playabilityStatus': {'status': 'UNPLAYABLE', 'reason': 'private-fixture'}}
+                if client['clientName'] == 'ANDROID_MUSIC':
+                    assert 'browserName' not in client and 'platform' not in client
+                    response = {'playabilityStatus': {'status': 'OK'}, 'videoDetails': {'videoId': 'abcdefghijk'},
+                                'streamingData': {'adaptiveFormats': [{'itag': 140, 'mimeType': 'audio/mp4',
+                                    'url': 'https://fixture.googlevideo.com/videoplayback?fixture=private'}]}}
+                data = json.dumps(response).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            assert body['videoId'] in ('abcdefghijk', 'partial0001')
             assert body['playbackContext']['contentPlaybackContext']['signatureTimestamp'] == 20123
             response = {'videoDetails': {'videoId': 'abcdefghijk'}, 'playbackTracking': {
                 name: {'baseUrl': 'https://s.youtube.com/api/stats/'+path+'?docid=abcdefghijk&ei=fixture'}
                 for name, path in [('videostatsPlaybackUrl', 'playback'), ('videostatsWatchtimeUrl', 'watchtime')]}}
             response['playbackTracking']['youtubeRemarketingUrl'] = {'baseUrl': 'https://outside.invalid/not-requested'}
-            if body['context']['client']['clientName'] == 'WEB_REMIX':
+            if body['videoId'] == 'partial0001':
+                response['videoDetails']['videoId'] = 'partial0001'
+                response['playbackTracking'] = {'videostatsPlaybackUrl': {
+                    'baseUrl': 'https://s.youtube.com/api/stats/playback?docid=partial0001'}}
+            elif body['context']['client']['clientName'] == 'WEB_REMIX':
                 response = {'playabilityStatus': {'status': 'UNPLAYABLE'}}
             data=json.dumps(response).encode()
             self.send_response(200)
@@ -82,6 +119,15 @@ with tempfile.TemporaryDirectory(prefix='neisora-listening-https-') as temporary
         subprocess.run(['cargo', 'test', '--locked', '--manifest-path', 'src-tauri/Cargo.toml',
                         '-p', 'neisora-player', 'listening::tests::https_contract', '--', '--ignored', '--nocapture'],
                        env=env, check=True, timeout=180)
+        records.clear()
+        playback_fixture = True
+        subprocess.run(['cargo', 'test', '--locked', '--manifest-path', 'src-tauri/Cargo.toml',
+                        '-p', 'neisora-player', '--features', 'native-only-extractor,native-mpv,linux-mpris',
+                        'player::tests::https_player_fallback', '--', '--ignored', '--nocapture'],
+                       env=env, check=True, timeout=180)
+        assert [r['body']['context']['client']['clientName'] for r in records if r['body']] == [
+            'VISIONOS', 'WEB_REMIX', 'VISIONOS', 'WEB_REMIX', 'ANDROID_MUSIC']
+        assert sum(r['path'].endswith('/base.js') for r in records) == 1
     finally:
         server.shutdown()
         server.server_close()

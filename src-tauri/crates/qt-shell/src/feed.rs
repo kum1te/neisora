@@ -91,9 +91,16 @@ impl Navigation {
     }
 
     pub(super) fn refreshes_playlist_changes(&self) -> bool {
-        self.entries
-            .get(self.cursor)
-            .is_some_and(|target| matches!(target.action.as_str(), "browse" | "library"))
+        self.entries.get(self.cursor).is_some_and(|target| {
+            matches!(target.action.as_str(), "browse" | "library")
+                || (target.action == "search"
+                    && matches!(
+                        neisora_core::sharing::parse_link(
+                            target.args["query"].as_str().unwrap_or_default()
+                        ),
+                        Ok(Some(neisora_core::sharing::Link::Collection(_)))
+                    ))
+        })
     }
     pub(super) fn showing_history(&self) -> bool {
         self.entries
@@ -413,14 +420,28 @@ impl Backend {
                     if query.is_empty() || query.len() > 512 {
                         return Err("Некорректный запрос".into());
                     }
-                    self.view_state(request,
-                    json!({"page":"search","title":format!("Поиск: {query}"),"loading":true,"status":"Ищем музыку…","sections":[]}),
-                );
-                    (
-                        "search",
-                        format!("Поиск: {query}"),
-                        self.api.search(query).await,
-                    )
+                    let link = neisora_core::sharing::parse_link(&query);
+                    let page =
+                        if matches!(link, Ok(Some(neisora_core::sharing::Link::Collection(_)))) {
+                            "collection"
+                        } else {
+                            "search"
+                        };
+                    let mut heading = if matches!(link, Ok(None)) {
+                        format!("Поиск: {query}")
+                    } else {
+                        "YouTube Music".to_owned()
+                    };
+                    self.view_state(request,json!({"page":page,"title":heading,"loading":true,"status":"Ищем музыку…","sections":[]}));
+                    let result = self.api.search(query).await;
+                    if page == "collection" {
+                        if let Ok(feed) = &result {
+                            if !feed.title.is_empty() {
+                                heading = feed.title.clone()
+                            }
+                        }
+                    }
+                    (page, heading, result)
                 }
                 "browse" => {
                     let item: Item = serde_json::from_value(args["entry"].clone())
@@ -461,9 +482,23 @@ impl Backend {
             if self.api.session_generation() != account {
                 return Ok(());
             }
+            let stage = if action == "search" {
+                neisora_core::diagnostics::Stage::Search
+            } else {
+                neisora_core::diagnostics::Stage::Browse
+            };
+            self.player.diagnostics.record(
+                stage,
+                if result.is_ok() {
+                    neisora_core::diagnostics::Outcome::Ready
+                } else {
+                    neisora_core::diagnostics::Outcome::Failed
+                },
+                result.as_ref().err().map(String::as_str),
+            );
             let feed = match result {
                 Ok(feed) => Arc::new(feed),
-                Err(_) => {
+                Err(error) => {
                     let authenticated = self.api.authenticated().await;
                     if self.api.session_generation() != account {
                         return Ok(());
@@ -473,7 +508,7 @@ impl Backend {
                     self.view_state(request,json!({
                     "authenticated":authenticated,"loading":false,"feedError":true,
                     "hasMore":false,"moreLoading":false,
-                    "status":"Музыка пока не загрузилась. Проверь подключение и попробуй обновить страницу."
+                    "status":if error=="Некорректная ссылка YouTube"{"Некорректная ссылка YouTube"}else{"Музыка пока не загрузилась. Проверь подключение и попробуй обновить страницу."}
                 }));
                     return Ok(());
                 }

@@ -55,7 +55,7 @@ enum Message {
 }
 struct Endpoints {
     playback: Url,
-    watchtime: Url,
+    watchtime: Option<Url>,
     version: String,
     client_name: &'static str,
     registered: bool,
@@ -65,6 +65,7 @@ struct Endpoints {
 }
 
 pub struct Listening {
+    pub(crate) diagnostics: Arc<crate::diagnostics::Diagnostics>,
     events: crate::player_events::PlayerEvents,
     api: Api,
     path: PathBuf,
@@ -126,6 +127,11 @@ impl Session {
         if let Some((last, from, was_playing)) = self.last {
             let elapsed = now.saturating_duration_since(last).as_secs_f64();
             let advance = position - from;
+            // Volume and device notifications carry the previous time-pos.
+            // They cannot shorten the interval between consecutive audio samples.
+            if playing && was_playing && advance == 0. && elapsed <= 2.5 {
+                return;
+            }
             // Native seek events also clear last. The bound rejects missed seek
             // events, backwards jumps and long observer gaps rather than guessing.
             if playing
@@ -263,6 +269,7 @@ impl Listening {
             .unwrap_or(true);
         let (tx, rx) = mpsc::channel(16);
         Arc::new(Self {
+            diagnostics: Arc::default(),
             events,
             api,
             path,
@@ -316,6 +323,7 @@ impl Listening {
                 4 => "login",
                 5 => "rejected",
                 6 => "limited",
+                7 => "registered",
                 _ => "waiting",
             },
         }
@@ -479,7 +487,23 @@ impl Listening {
             let result = tokio::select! {v=job=>Some(v),_=this.api.session_changed(report.identity.account)=>None,_=this.preference_changed(report.identity.preference)=>None};
             if let Some(result) = result {
                 if this.current(&report.identity) {
+                    use crate::diagnostics::{Outcome, Stage};
+                    this.diagnostics.record(
+                        Stage::Listening,
+                        if result.is_ok() {
+                            Outcome::Ready
+                        } else {
+                            Outcome::Failed
+                        },
+                        result.as_ref().err().map(String::as_str),
+                    );
                     this.set_state(match result.as_ref().err().map(String::as_str) {
+                        None if cache
+                            .iter()
+                            .any(|e| e.cpn == report.identity.cpn && e.watchtime.is_none()) =>
+                        {
+                            7
+                        }
                         None => 1,
                         Some("YouTube не вернул учёт прослушивания") => 3,
                         Some("Нужен повторный вход в YouTube") => 4,
@@ -518,7 +542,12 @@ impl Listening {
             };
             let endpoints = Endpoints {
                 playback: get("videostatsPlaybackUrl", "/api/stats/playback")?,
-                watchtime: get("videostatsWatchtimeUrl", "/api/stats/watchtime")?,
+                watchtime: match value["playbackTracking"]["videostatsWatchtimeUrl"]["baseUrl"]
+                    .as_str()
+                {
+                    None | Some("") => None,
+                    Some(_) => Some(get("videostatsWatchtimeUrl", "/api/stats/watchtime")?),
+                },
                 version,
                 client_name,
                 registered: false,
@@ -557,11 +586,14 @@ impl Listening {
         if !self.current(key) {
             return Err("Сессия прослушивания изменилась".into());
         }
+        let Some(watchtime) = &endpoints.watchtime else {
+            return Ok(());
+        };
         self.api
             .listening_stats(
                 client,
                 stats_url(
-                    &endpoints.watchtime,
+                    watchtime,
                     report,
                     &endpoints.version,
                     endpoints.client_name,
@@ -618,6 +650,15 @@ mod tests {
         assert_eq!(s.take(false).unwrap().spans, vec![(1., 11.)]);
         let final_report = s.take(true).unwrap();
         assert!(final_report.final_report && final_report.spans.is_empty());
+    }
+    #[test]
+    fn unchanged_position_notifications_do_not_erase_progress() {
+        let mut s = Session::new(identity());
+        let t = Instant::now();
+        s.observe(t, &state(0.));
+        s.observe(t + Duration::from_millis(980), &state(0.));
+        s.observe(t + Duration::from_secs(1), &state(1.));
+        assert_eq!(s.take(false).unwrap().spans, vec![(0., 1.)]);
     }
     #[test]
     fn pause_buffering_idle_and_seek_do_not_invent_listening() {
@@ -851,6 +892,16 @@ mod tests {
             .iter()
             .filter(|r| r["path"].as_str().unwrap().starts_with("/api/stats/"))
             .all(|r| r["authenticated"] == true));
+        report.identity.id = "partial0001".into();
+        report.identity.cpn = nonce();
+        sync.deliver(&client, &mut cache, &report).await.unwrap();
+        sync.deliver(&client, &mut cache, &report).await.unwrap();
+        let partial: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(directory.join("requests.json")).unwrap())
+                .unwrap();
+        assert_eq!(partial.len(), records.len() + 2);
+        assert_eq!(partial.last().unwrap()["path"], "/api/stats/playback");
+        assert_eq!(partial.last().unwrap()["query"]["docid"][0], "partial0001");
         let redirect =
             Url::parse("https://music.youtube.com/api/stats/watchtime?test_redirect=1").unwrap();
         assert!(api
@@ -862,7 +913,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             before.len(),
-            records.len() + 1,
+            partial.len() + 1,
             "redirect must not be followed"
         );
         api.logout().await.unwrap();

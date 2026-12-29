@@ -1,5 +1,6 @@
 """Check responsive layouts and shutdown during pending requests in a disposable Linux profile."""
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -109,6 +110,62 @@ LAYOUT = """
 """
 
 
+# The smoke queue has three intentional occurrences of the same synthetic WAV.
+# Run before the built-in capture sequence and with external connections disabled.
+BLOCKING = """
+    Timer {
+        interval:100
+        running:true
+        repeat:true
+        property int phase:0
+        property int ticks:0
+        onTriggered:{
+            if(++ticks>100){Qt.quit();return}
+            switch(phase){
+            case 0:
+                backend.command("smoke-play")
+                break
+            case 1:
+                if(!vm.active || vm.position<0.25)return
+                backend.command("ban-track",{key:"current",generation:vm.playbackGeneration})
+                break
+            case 2:
+                if(vm.active || vm.queueIndex!==2 || !vm.bans?.entries.length)return
+                backend.command("toggle")
+                break
+            case 3:
+                if(vm.resolving || vm.queueLoading)return
+                if(vm.active){Qt.quit();return}
+                backend.command("enable-bans",{enabled:false})
+                break
+            case 4:
+                if(vm.bans.enabled)return
+                backend.command("toggle")
+                break
+            case 5:
+                if(!vm.active || vm.position<0.25)return
+                backend.command("enable-bans",{enabled:true})
+                break
+            case 6:
+                if(vm.active || !vm.bans.enabled)return
+                backend.command("unban-track",{id:vm.bans.entries[0].id})
+                break
+            case 7:
+                if(vm.bans.entries.length)return
+                backend.command("export-diagnostics")
+                break
+            default:
+                if(!vm.notice)return
+                console.log("NEISORA_BLOCKING_DONE")
+                Qt.quit()
+            }
+            phase++
+        }
+    }
+}
+"""
+
+
 def run(binary, root):
     runtime = root / 'run'
     runtime.mkdir(mode=0o700)
@@ -154,6 +211,18 @@ def run(binary, root):
                     b'items in the process of being created', b'objects in the process of being created'):
         assert failure not in layout.stderr, layout.stderr[-1200:]
     print('Layout, search and sleep dialog checks passed')
+    downloads = root / 'Downloads'
+    downloads.mkdir(exist_ok=True)
+    (root / 'config/user-dirs.dirs').write_text('XDG_DOWNLOAD_DIR="$HOME/Downloads"\n')
+    main.write_text(template[:-1] + BLOCKING)
+    blocking = subprocess.run([*cmd, '--capture-dir', root / 'captures'], env=isolated,
+                              capture_output=True, timeout=14)
+    assert blocking.returncode == 0 and b'NEISORA_BLOCKING_DONE' in blocking.stderr, blocking.stderr[-1200:]
+    report, = downloads.glob('neisora-*.json')
+    contents = report.read_text()
+    assert json.loads(contents)['schema'] == 2
+    assert all(value not in contents for value in ('smoke.wav', 'local:', str(root), 'https://'))
+    print('Blocked repeats, temporary disable, re-enable, removal and JSON export passed')
     for index in range(10):
         main.write_text(template[:-1] + TIMERS.replace('DELAY_MS', str(305 + 26 * index)))
         with socket.socket() as proxy:

@@ -44,9 +44,16 @@ impl Default for PlayerState {
 
 #[derive(Clone)]
 struct StreamInfo {
+    alternate: Option<String>,
     url: String,
     headers: Vec<String>,
     user_agent: String,
+}
+impl StreamInfo {
+    fn into_alternate(mut self) -> Option<Self> {
+        self.url = self.alternate.take()?;
+        Some(self)
+    }
 }
 #[derive(Clone)]
 struct ActivePlayback {
@@ -86,7 +93,7 @@ pub struct Player {
     streams: Mutex<HashMap<String, (Instant, StreamInfo)>>,
     flights: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     generation: Arc<AtomicU64>,
-    recovered_generation: AtomicU64,
+    recovery_budget: std::sync::Mutex<(u64, usize)>,
     pending_generation: AtomicU64,
     shutting_down: AtomicBool,
     mpv_epoch: Arc<AtomicU64>,
@@ -116,6 +123,18 @@ fn resume_position(position: f64) -> Result<f64, String> {
     }
 }
 
+pub fn retryable_stream_error(error: &str) -> bool {
+    !matches!(
+        error,
+        "native_extractor:login_required"
+            | "native_extractor:session_verification_required"
+            | "native_extractor:offline"
+            | "native_extractor:session_changed"
+            | "native_extractor:rate_limited"
+            | "native_extractor:response_mismatch"
+    )
+}
+
 fn valid_video_id(id: &str) -> bool {
     id.len() == 11
         && id
@@ -129,8 +148,20 @@ fn native_extract_error_class(error: &str) -> &'static str {
         "session_verification_required"
     } else if error == "YouTube требует входа для этой записи" {
         "login_required"
-    } else if error.contains("не разрешил воспроизведение") {
-        "playability_rejected"
+    } else if error == "YouTube не вернул поток для этой записи" {
+        "unplayable"
+    } else if error == "Ошибка ответа плеера YouTube" {
+        "player_error"
+    } else if error == "Трансляция сейчас не идёт" {
+        "offline"
+    } else if error.contains("HTTP 403") {
+        "http_403"
+    } else if error.contains("HTTP 400 ") {
+        "http_400"
+    } else if error.contains("HTTP 429") {
+        "rate_limited"
+    } else if error.contains("Сессия YouTube устарела") {
+        "login_required"
     } else if error.contains("адаптивные форматы") || error.contains("audio-only формат")
     {
         "missing_audio_formats"
@@ -139,7 +170,8 @@ fn native_extract_error_class(error: &str) -> &'static str {
         "player_script_unavailable"
     } else if error.contains("сигнатур") {
         "challenge_unavailable"
-    } else if error.starts_with("Запрос к YouTube:")
+    } else if error == "Не удалось запросить публичный плеер YouTube"
+        || error.starts_with("Запрос к YouTube:")
         || error.contains("вернул HTTP")
         || error.contains("ответ сервиса")
     {
@@ -265,11 +297,13 @@ impl Player {
             }
         }
         let events = crate::player_events::PlayerEvents::new();
+        let listening = crate::listening::Listening::new(api.clone(), events.clone());
         Self {
-            listening: crate::listening::Listening::new(api.clone(), events.clone()),
+            diagnostics: listening.diagnostics.clone(),
+            listening,
             api,
             output: Arc::new(crate::audio_output::Output::new(directory.clone())),
-            diagnostics: Arc::new(Diagnostics::default()),
+
             events,
             sleep,
             socket: crate::transport::endpoint(&directory),
@@ -286,7 +320,7 @@ impl Player {
             streams: Mutex::new(HashMap::new()),
             flights: Mutex::new(HashMap::new()),
             generation: Arc::new(AtomicU64::new(0)),
-            recovered_generation: AtomicU64::new(0),
+            recovery_budget: std::sync::Mutex::new((0, 0)),
             pending_generation: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             mpv_epoch: Arc::new(AtomicU64::new(0)),
@@ -720,7 +754,7 @@ impl Player {
 
         #[cfg(feature = "native-only-extractor")]
         {
-            match self.extract_native(id, epoch).await {
+            match self.extract_native(id, epoch, retry).await {
                 Ok(stream) => {
                     let mut cache = self.streams.lock().await;
                     if epoch != self.session_epoch.load(Ordering::SeqCst)
@@ -760,7 +794,7 @@ impl Player {
                 .as_deref()
                 == Some(std::ffi::OsStr::new("1"));
             if try_native_extractor {
-                match self.extract_native(id, epoch).await {
+                match self.extract_native(id, epoch, retry).await {
                     Ok(stream) => {
                         let mut cache = self.streams.lock().await;
                         if epoch != self.session_epoch.load(Ordering::SeqCst)
@@ -870,6 +904,7 @@ impl Player {
                 .unwrap_or(crate::api::UA)
                 .to_owned();
             let stream = StreamInfo {
+                alternate: None,
                 url,
                 headers,
                 user_agent,
@@ -892,13 +927,34 @@ impl Player {
         }
     }
 
-    async fn extract_native(&self, id: &str, player_epoch: u64) -> Result<StreamInfo, String> {
+    async fn extract_native(
+        &self,
+        id: &str,
+        player_epoch: u64,
+        _retry: bool,
+    ) -> Result<StreamInfo, String> {
         let account_epoch = self.api.session_generation();
         let signature_timestamp = self.api.signature_timestamp().await?;
         #[cfg(feature = "native-extractor")]
+        self.diagnostics.record(
+            Stage::PlayerTimestamp,
+            if signature_timestamp.is_some() {
+                Outcome::Ready
+            } else {
+                Outcome::Failed
+            },
+            None,
+        );
+        #[cfg(feature = "native-extractor")]
         let response = self
             .api
-            .playback_player(id, signature_timestamp, account_epoch)
+            .playback_player(
+                id,
+                signature_timestamp,
+                account_epoch,
+                _retry,
+                &self.diagnostics,
+            )
             .await?;
         #[cfg(feature = "native-extractor")]
         let mut extraction_agent = response.user_agent;
@@ -923,12 +979,22 @@ impl Player {
         }
         let formats = crate::youtube_extractor::audio_formats(&response).map_err(str::to_owned)?;
         #[cfg(feature = "native-extractor")]
+        let alternate;
+        #[cfg(not(feature = "native-extractor"))]
+        let alternate = None;
+        #[cfg(feature = "native-extractor")]
         let url = {
             let mut formats = formats;
             if let Some(format) = formats
                 .first()
                 .filter(|format| format.ready_url().is_some())
             {
+                alternate = formats
+                    .iter()
+                    .skip(1)
+                    .filter_map(|f| f.ready_url())
+                    .find(|u| Some(*u) != format.ready_url())
+                    .map(ToString::to_string);
                 format.ready_url().unwrap().as_str().to_owned()
             } else {
                 let player_url = crate::youtube_extractor::player_script_url(
@@ -943,7 +1009,13 @@ impl Player {
                     {
                         let corrected_response = self
                             .api
-                            .playback_player(id, Some(timestamp), account_epoch)
+                            .playback_player(
+                                id,
+                                Some(timestamp),
+                                account_epoch,
+                                _retry,
+                                &self.diagnostics,
+                            )
                             .await?;
                         if player_epoch != self.session_epoch.load(Ordering::SeqCst)
                             || account_epoch != self.api.session_generation()
@@ -964,6 +1036,12 @@ impl Player {
                             .filter(|format| format.ready_url().is_some())
                         {
                             return Ok(StreamInfo {
+                                alternate: formats
+                                    .iter()
+                                    .skip(1)
+                                    .filter_map(|f| f.ready_url())
+                                    .find(|u| Some(*u) != format.ready_url())
+                                    .map(ToString::to_string),
                                 url: format.ready_url().unwrap().as_str().to_owned(),
                                 headers: Vec::new(),
                                 user_agent: extraction_agent.to_owned(),
@@ -1018,11 +1096,14 @@ impl Player {
                 {
                     return Err("Сессия изменилась. Повтори запрос.".into());
                 }
-                formats
+                let mut urls = formats
                     .iter()
-                    .find_map(|format| format.resolved_url(&results))
-                    .ok_or("Не удалось обработать сигнатуру потока YouTube")?
-                    .to_string()
+                    .filter_map(|format| format.resolved_url(&results));
+                let primary = urls
+                    .next()
+                    .ok_or("Не удалось обработать сигнатуру потока YouTube")?;
+                alternate = urls.find(|url| url != &primary).map(String::from);
+                primary.to_string()
             }
         };
         #[cfg(not(feature = "native-extractor"))]
@@ -1033,6 +1114,7 @@ impl Player {
             .as_str()
             .to_owned();
         Ok(StreamInfo {
+            alternate,
             url,
             headers: Vec::new(),
             #[cfg(feature = "native-extractor")]
@@ -1100,9 +1182,21 @@ impl Player {
         crate::process::output(cmd, Duration::from_secs(30), 8 * 1024 * 1024).await
     }
 
-    fn claim_recovery(&self, generation: u64) -> bool {
-        generation == self.generation.load(Ordering::SeqCst)
-            && self.recovered_generation.swap(generation, Ordering::SeqCst) != generation
+    // A stream may open successfully and immediately break again. Charge each
+    // actual reopen against the same budget, even across separate end-file events.
+    fn claim_recovery(&self, generation: u64) -> Option<usize> {
+        let mut budget = self.recovery_budget.lock().unwrap();
+        if self.generation() != generation {
+            return None;
+        }
+        if budget.0 != generation {
+            *budget = (generation, 0)
+        }
+        if budget.1 >= 3 {
+            return None;
+        }
+        budget.1 += 1;
+        Some(budget.1)
     }
 
     async fn load_confirmed(&self, stream: &StreamInfo) -> Result<i64, String> {
@@ -1188,6 +1282,12 @@ impl Player {
                 }
                 if let Some(id) = wanted {
                     if failures.contains(&id) {
+                        #[cfg(feature = "native-mpv")]
+                        if let Ok(relay) = &self.media_relay {
+                            if let Some(reason) = relay.failure(&load_url).await {
+                                return Err(reason.to_owned());
+                            }
+                        }
                         return Err("YouTube не отдал рабочий аудиопоток".into());
                     }
                     if loaded == Some(id) {
@@ -1207,6 +1307,7 @@ impl Player {
         generation: u64,
         retry: bool,
         position: f64,
+        backup: &Mutex<Option<StreamInfo>>,
     ) -> Result<(), String> {
         let changed = self.play_change.notified();
         tokio::pin!(changed);
@@ -1223,7 +1324,14 @@ impl Player {
             Outcome::Started,
             None,
         );
-        let result = tokio::select! { stream=self.resolve_stream(id, retry)=>stream, _=changed=>return Ok(()) };
+        let saved = backup.lock().await.take();
+        let result = if let Some(stream) = saved {
+            self.diagnostics
+                .record(Stage::AlternateAudio, Outcome::Started, None);
+            Ok(stream)
+        } else {
+            tokio::select! { stream=self.resolve_stream(id, retry)=>stream, _=changed=>return Ok(()) }
+        };
         self.diagnostics.record(
             Stage::Resolve,
             if result.is_ok() {
@@ -1247,7 +1355,23 @@ impl Player {
         *self.playback.lock().await = None;
         self.send(json!(["set_property", "pause", true])).await?;
         let entry =
-            tokio::select! { entry=self.load_confirmed(&stream)=>entry?, _=changed=>return Ok(()) };
+            tokio::select! { entry=self.load_confirmed(&stream)=>entry, _=changed=>return Ok(()) };
+        let entry = match entry {
+            Ok(id) => id,
+            Err(error) => {
+                {
+                    let mut cached = self.streams.lock().await;
+                    if cached
+                        .get(id)
+                        .is_some_and(|(_, item)| item.url == stream.url)
+                    {
+                        cached.remove(id);
+                    }
+                }
+                *backup.lock().await = stream.into_alternate();
+                return Err(error);
+            }
+        };
         if generation != self.generation.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -1288,6 +1412,18 @@ impl Player {
         true
     }
     pub async fn play(&self, id: String, position: f64, automatic: bool) -> Result<(), String> {
+        self.play_with_progress(id, position, automatic, |_| {})
+            .await
+    }
+
+    pub async fn play_with_progress(
+        &self,
+        id: String,
+        position: f64,
+        automatic: bool,
+        progress: impl Fn(usize),
+    ) -> Result<(), String> {
+        let account = self.api.session_generation();
         if !valid_video_id(&id) {
             return Err("Некорректный ID трека".into());
         }
@@ -1313,13 +1449,83 @@ impl Player {
             *self.playback.lock().await = None;
             self.quiet(true).await?;
         }
-        match self.start_stream(&id, generation, false, position).await {
-            Ok(()) => Ok(()),
-            Err(_) if self.claim_recovery(generation) => {
-                self.start_stream(&id, generation, true, position).await
+        self.open_remote(&id, generation, account, position, false, progress)
+            .await
+    }
+
+    async fn open_remote(
+        &self,
+        id: &str,
+        generation: u64,
+        account: u64,
+        position: f64,
+        recovery: bool,
+        progress: impl Fn(usize),
+    ) -> Result<(), String> {
+        // This alternate can only be used by this track and this load operation.
+        let backup = Mutex::new(None);
+        self.retry_remote(generation, account, recovery, progress, |fresh| {
+            self.start_stream(id, generation, fresh, position, &backup)
+        })
+        .await
+    }
+
+    async fn retry_remote<F: std::future::Future<Output = Result<(), String>>>(
+        &self,
+        generation: u64,
+        account: u64,
+        recovery: bool,
+        progress: impl Fn(usize),
+        open: impl Fn(bool) -> F,
+    ) -> Result<(), String> {
+        let current =
+            || self.generation() == generation && self.api.session_generation() == account;
+        for number in 1..=3 {
+            let changed = self.play_change.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !current() {
+                return Ok(());
             }
-            Err(error) => Err(error),
+            let attempt = if recovery {
+                self.claim_recovery(generation)
+                    .ok_or("Поток повторно прервался после восстановления")?
+            } else {
+                number
+            };
+            if attempt > 1 {
+                progress(attempt);
+                let delay = if attempt == 2 { 600 } else { 1800 };
+                tokio::select! {
+                    _=tokio::time::sleep(Duration::from_millis(delay))=>{},
+                    _=changed=>return Ok(()),
+                    _=self.api.session_changed(account)=>return Ok(()),
+                }
+                if !current() {
+                    return Ok(());
+                }
+            }
+            let result = open(recovery || attempt > 1).await;
+            if !current() {
+                return Ok(());
+            }
+            let Err(error) = result else { return Ok(()) };
+            if attempt == 3 || !retryable_stream_error(&error) {
+                return Err(error);
+            }
+            if attempt == 1
+                && matches!(
+                    error.as_str(),
+                    "native_extractor:player_error"
+                        | "native_extractor:player_script_unavailable"
+                        | "native_extractor:challenge_unavailable"
+                        | "native_extractor:youtube_config_unavailable"
+                )
+            {
+                self.api.invalidate_playback_config(account).await;
+            }
         }
+        unreachable!()
     }
 
     pub async fn play_local(
@@ -1363,6 +1569,7 @@ impl Player {
             return Ok(());
         }
         let stream = StreamInfo {
+            alternate: None,
             url,
             headers: vec![],
             user_agent: String::new(),
@@ -1385,16 +1592,25 @@ impl Player {
     }
 
     pub async fn recover(&self, id: String, generation: u64, position: f64) -> Result<(), String> {
+        self.recover_with_progress(id, generation, position, |_| {})
+            .await
+    }
+    pub async fn recover_with_progress(
+        &self,
+        id: String,
+        generation: u64,
+        position: f64,
+        progress: impl Fn(usize),
+    ) -> Result<(), String> {
+        let account = self.api.session_generation();
         if generation != self.generation.load(Ordering::SeqCst)
             || self.current_track.borrow().as_str() != id
         {
             return Ok(());
         }
         self.streams.lock().await.remove(&id);
-        if !self.claim_recovery(generation) {
-            return Err("YouTube прервал поток повторно. Попробуй запустить трек ещё раз.".into());
-        }
-        self.start_stream(&id, generation, true, position).await
+        self.open_remote(&id, generation, account, position, true, progress)
+            .await
     }
 
     pub async fn snapshot(&self) -> PlayerState {
@@ -1814,7 +2030,7 @@ mod tests {
         }
     }
     #[test]
-    fn recovery_is_once_per_listen_and_ignores_superseded_tracks() {
+    fn recovery_is_bounded_per_listen_and_ignores_superseded_tracks() {
         let player = Player::new(
             std::env::temp_dir(),
             Arc::new(crate::sleep_timer::SleepTimer::default()),
@@ -1824,12 +2040,156 @@ mod tests {
             .unwrap(),
         );
         player.generation.store(1, Ordering::SeqCst);
-        assert!(player.claim_recovery(1));
-        assert!(!player.claim_recovery(1));
+        for n in 1..=3 {
+            assert_eq!(player.claim_recovery(1), Some(n));
+        }
+        assert_eq!(player.claim_recovery(1), None);
         player.generation.store(2, Ordering::SeqCst);
-        assert!(!player.claim_recovery(1));
-        assert!(player.claim_recovery(2));
+        assert_eq!(player.claim_recovery(1), None);
+        assert_eq!(player.claim_recovery(2), Some(1));
     }
+
+    #[cfg(feature = "native-only-extractor")]
+    #[tokio::test]
+    #[ignore = "requires tools/listening_https_check.py"]
+    async fn https_player_fallback_after_unplayable_without_page_sts() {
+        let root = PathBuf::from(std::env::var("NEISORA_LISTENING_TLS_FIXTURE").unwrap());
+        assert_eq!(root.parent(), Some(std::path::Path::new("/tmp")));
+        assert!(root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("neisora-listening-https-"));
+        let port = std::env::var("NEISORA_LISTENING_TLS_PORT")
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .timeout(Duration::from_secs(3))
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve("www.youtube.com", ([127, 0, 0, 1], port).into())
+            .resolve("music.youtube.com", ([127, 0, 0, 1], port).into())
+            .add_root_certificate(
+                reqwest::Certificate::from_pem(&std::fs::read(root.join("cert.pem")).unwrap())
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        let dir = root.join("player-fixture");
+        let mut api = crate::api::Api::new(dir.clone()).unwrap();
+        api.client = client.clone();
+        api.extraction_client = client.clone();
+        api.player_script_client = client;
+        api.save_cookies_if_current(
+            ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tsynthetic-fixture-only\n",
+            0,
+        )
+        .await
+        .unwrap();
+        let player = Player::new(
+            dir,
+            Arc::new(crate::sleep_timer::SleepTimer::default()),
+            api,
+        );
+        let id = "abcdefghijk";
+        assert_eq!(
+            player.resolve_stream(id, false).await.err().as_deref(),
+            Some("native_extractor:unplayable")
+        );
+        let stream = player.resolve_stream(id, true).await.unwrap();
+        assert_eq!(
+            stream.url,
+            "https://fixture.googlevideo.com/videoplayback?fixture=private"
+        );
+        let report = serde_json::to_string(&player.diagnostics.snapshot()).unwrap();
+        for code in ["music_web", "music_mobile", "public_player", "unplayable"] {
+            assert!(report.contains(code));
+        }
+        for sensitive in ["private", "fixture", "googlevideo", id] {
+            assert!(!report.contains(sensitive));
+        }
+    }
+
+    #[test]
+    fn alternate_is_single_use_and_keeps_stream_headers() {
+        let stream = StreamInfo {
+            url: "first".into(),
+            alternate: Some("second".into()),
+            user_agent: "test".into(),
+            headers: vec!["Accept: audio/*".into()],
+        };
+        let next = stream.into_alternate().unwrap();
+        assert_eq!(next.url, "second");
+        assert_eq!(next.user_agent, "test");
+        assert_eq!(next.headers.len(), 1);
+        assert!(next.into_alternate().is_none());
+    }
+
+    #[tokio::test]
+    async fn transient_player_replies_retry_fresh_but_login_and_cancellation_stop() {
+        use std::cell::RefCell;
+        let dir = std::env::temp_dir().join(format!("neisora-retry-test-{}", std::process::id()));
+        let api = crate::api::Api::new(dir.clone()).unwrap();
+        let account = api.session_generation();
+        let player = Player::new(
+            dir,
+            Arc::new(crate::sleep_timer::SleepTimer::default()),
+            api,
+        );
+        player.generation.store(1, Ordering::SeqCst);
+        let calls = RefCell::new(Vec::new());
+        let progress = RefCell::new(Vec::new());
+        player
+            .retry_remote(
+                1,
+                account,
+                false,
+                |n| progress.borrow_mut().push(n),
+                |fresh| {
+                    calls.borrow_mut().push(fresh);
+                    std::future::ready(match calls.borrow().len() {
+                        1 => Err("native_extractor:unplayable".into()),
+                        2 => Err("native_extractor:player_error".into()),
+                        _ => Ok(()),
+                    })
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(*calls.borrow(), [false, true, true]);
+        assert_eq!(*progress.borrow(), [2, 3]);
+        assert!(player
+            .retry_remote(
+                1,
+                account,
+                false,
+                |_| panic!("login must not retry"),
+                |_| std::future::ready(Err("native_extractor:login_required".into()))
+            )
+            .await
+            .is_err());
+        player
+            .retry_remote(
+                1,
+                account,
+                true,
+                |n| {
+                    assert_eq!(n, 2);
+                    player.generation.store(2, Ordering::SeqCst);
+                    player.play_change.notify_waiters();
+                },
+                |fresh| {
+                    assert!(fresh);
+                    assert_eq!(player.generation(), 1);
+                    std::future::ready(Err("native_extractor:network_or_http".into()))
+                },
+            )
+            .await
+            .unwrap();
+    }
+
     #[cfg(all(unix, not(feature = "native-mpv")))]
     #[tokio::test]
     async fn load_waits_for_real_audio_and_reports_failed_open() {
@@ -1854,6 +2214,7 @@ mod tests {
             .unwrap();
         drop(connect_mpv(&mut child, &player.socket).await.unwrap());
         let invalid = StreamInfo {
+            alternate: None,
             url: dir.join("missing.wav").to_string_lossy().into_owned(),
             user_agent: crate::api::UA.into(),
             headers: vec!["Accept: */*".into()],

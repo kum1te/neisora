@@ -4,8 +4,18 @@ use std::{collections::VecDeque, sync::Mutex, time::Instant};
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
+    Search,
+    Browse,
+    Queue,
+    Login,
+    Listening,
     Resolve,
+    PlayerTimestamp,
+    PublicPlayer,
+    MusicWeb,
+    MusicMobile,
     OpenAudio,
+    AlternateAudio,
     Playback,
     Recovery,
     Control,
@@ -20,15 +30,27 @@ pub enum Outcome {
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Code {
+    Network,
+    Http403,
+    Http400,
+    Http5xx,
+    HttpRedirect,
+    AudioOpen,
+    RateLimit,
     Timeout,
     AccessDenied,
     Unavailable,
+    Unplayable,
+    PlayerError,
+    MissingAudioFormats,
+    ProviderRejected,
     Component,
     Unknown,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Event {
+    pub milliseconds_ago: u128,
     pub seconds_ago: u64,
     pub stage: Stage,
     pub outcome: Outcome,
@@ -48,7 +70,7 @@ impl Diagnostics {
     pub fn record(&self, stage: Stage, outcome: Outcome, error: Option<&str>) {
         let code = error.map(classify);
         let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
-        if events.len() == 32 {
+        if events.len() == 256 {
             events.pop_front();
         }
         events.push_back(Entry {
@@ -76,6 +98,7 @@ impl Diagnostics {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|e| Event {
+                milliseconds_ago: e.time.elapsed().as_millis(),
                 seconds_ago: e.time.elapsed().as_secs(),
                 stage: e.stage,
                 outcome: e.outcome,
@@ -86,15 +109,29 @@ impl Diagnostics {
 }
 fn classify(error: &str) -> Code {
     // The string is inspected only to produce an enum; never retained or serialized.
+    match error {
+        "media:403" | "native_extractor:http_403" => return Code::Http403,
+        "media:400" | "native_extractor:http_400" => return Code::Http400,
+        "media:5xx" => return Code::Http5xx,
+        "media:redirect" => return Code::HttpRedirect,
+        "YouTube не отдал рабочий аудиопоток" => return Code::AudioOpen,
+        _ => {}
+    }
     let error = error.to_lowercase();
     // The native extractor deliberately returns allowlisted classes instead of
     // raw provider errors. Preserve their meaning in the shared report as well.
     if let Some(native) = error.strip_prefix("native_extractor:") {
         match native {
-            "session_verification_required" | "login_required" | "playability_rejected" => {
+            "session_verification_required" | "login_required" => {
                 return Code::AccessDenied;
             }
-            "missing_audio_formats" | "provider_rejected" => return Code::Unavailable,
+            "rate_limited" => return Code::RateLimit,
+            "network_or_http" => return Code::Network,
+            "offline" => return Code::Unavailable,
+            "unplayable" => return Code::Unplayable,
+            "player_error" => return Code::PlayerError,
+            "missing_audio_formats" => return Code::MissingAudioFormats,
+            "provider_rejected" => return Code::ProviderRejected,
             "player_script_unavailable"
             | "challenge_unavailable"
             | "youtube_config_unavailable"
@@ -102,9 +139,24 @@ fn classify(error: &str) -> Code {
             _ => {}
         }
     }
+    if error.contains("429") || error.contains("лимит запросов") {
+        return Code::RateLimit;
+    }
     if error.contains("timeout") || error.contains("вовремя") || error.contains("ожидания")
     {
         Code::Timeout
+    } else if [
+        "сет",
+        "network",
+        "connect",
+        "dns",
+        "запрос к youtube",
+        "не удалось отправить",
+    ]
+    .iter()
+    .any(|e| error.contains(e))
+    {
+        Code::Network
     } else if ["403", "401", "sign in", "вход", "denied"]
         .iter()
         .any(|s| error.contains(s))
@@ -133,7 +185,7 @@ mod tests {
         for class in [
             "session_verification_required",
             "login_required",
-            "playability_rejected",
+            "unplayable",
             "missing_audio_formats",
             "challenge_unavailable",
             "response_mismatch",
@@ -156,8 +208,8 @@ mod tests {
             [
                 "access_denied",
                 "access_denied",
-                "access_denied",
-                "unavailable",
+                "unplayable",
+                "missing_audio_formats",
                 "component",
                 "component"
             ]
@@ -173,11 +225,11 @@ mod tests {
     #[test]
     fn report_is_bounded_and_drops_private_error_details() {
         let log = Diagnostics::default();
-        for _ in 0..100 {
+        for _ in 0..300 {
             log.record(Stage::Resolve,Outcome::Failed,Some("HTTP 403 https://googlevideo.com/?sig=PRIVATE_COOKIE /home/user/secret Song Name"));
         }
         let events = log.snapshot();
-        assert_eq!(events.len(), 32);
+        assert_eq!(events.len(), 256);
         let text = serde_json::to_string(&events).unwrap();
         assert!(text.contains("access_denied"));
         for secret in ["PRIVATE", "googlevideo", "secret", "Song", "HTTP"] {

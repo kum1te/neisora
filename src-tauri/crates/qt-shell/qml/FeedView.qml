@@ -8,6 +8,13 @@ Flickable {
     id:feed
     objectName:"feedView"
     required property var app
+    function currentPlaylist(item) {
+        return !!item.playlist && item.playlist===app.vm.playingPlaylist && !!app.vm.active
+    }
+    function playCard(item) {
+        if(currentPlaylist(item)) backend.command("toggle")
+        else backend.command("play",{key:item.key})
+    }
     property var shelfOffsets:({})
     readonly property bool hasFeed:!app.loading && !app.vm.feedError && app.sections.length>0
     readonly property bool collectionActions:!app.loading && app.page==="collection" && !!app.vm.collection?.browseId && !!app.vm.authenticated
@@ -80,7 +87,7 @@ Flickable {
                 property bool inViewport:visible && feed.visible && y+height>feed.contentY-300 && y<feed.contentY+feed.height+300
                 visible:feed.hasFeed
                 width:feed.width;height:visible && item ? item.implicitHeight+34 : 0
-                sourceComponent:sectionData.cards ? feedSection : songSection
+                sourceComponent:sectionData.cards && app.page!=="search" ? feedSection : songSection
             }
         }
         Item {width:feed.width;height:moreFeed.visible ? moreFeed.height+25 : 0
@@ -193,7 +200,7 @@ Flickable {
                     T {width:parent.width;text:app.featured.subtitle || Theme.t("Включай и оставайся в своём ритме.");font.pixelSize:12;color:app.frosted ? Theme.mix(Theme.text,Theme.surface,.76) : Theme.muted;height:implicitHeight;verticalAlignment:Text.AlignVCenter;lineHeightMode:Text.FixedHeight;lineHeight:21.6;maximumLineCount:2;wrapMode:Text.WordWrap}
                     Item {width:1;height:24}
                     Flow {width:parent.width;spacing:10
-                        UiButton {text:Theme.t("Слушать");primary:true;enabled:!app.vm.resolving && !app.vm.queueLoading;icon.source:"qrc:/icons/play-filled.svg";icon.width:17;icon.height:17;implicitHeight:app.frosted ? 43 : 41;onClicked:backend.command("play",{key:app.featured.key})}
+                        UiButton {readonly property bool playing:feed.currentPlaylist(app.featured) && !app.vm.paused;text:playing ? Theme.t("Пауза") : Theme.t("Слушать");primary:true;enabled:!app.vm.resolving && !app.vm.queueLoading;icon.source:playing ? "qrc:/icons/pause-filled.svg" : "qrc:/icons/play-filled.svg";icon.width:17;icon.height:17;implicitHeight:app.frosted ? 43 : 41;onClicked:feed.playCard(app.featured)}
                         UiButton {text:Theme.t("Открыть подборку");iconOnRight:true;icon.source:"qrc:/icons/arrow-up-right.svg";icon.width:15;icon.height:15;implicitHeight:39;onClicked:backend.command("browse",{key:app.featured.key})}
                     }
                 }
@@ -313,14 +320,16 @@ Flickable {
                             IconButton {
                                 id:cardPlay
                                 objectName:"cardPlay-"+card.modelData.key
-                                readonly property bool revealed:app.frosted || card.hovered || card.focusedWithin
+                                readonly property bool playing:feed.currentPlaylist(card.modelData) && !app.vm.paused
+                                enabled:!app.vm.resolving && !app.vm.queueLoading
+                                readonly property bool revealed:playing || app.frosted || card.hovered || card.focusedWithin
                                 anchors.bottom:parent.bottom;anchors.right:parent.right;anchors.margins:9
-                                prominent:true;glyph:"play-filled";text:Theme.t("Слушать");implicitWidth:app.frosted ? 34 : 38
+                                prominent:true;glyph:playing ? "pause-filled" : "play-filled";text:playing ? Theme.t("Пауза") : Theme.t("Слушать");implicitWidth:app.frosted ? 34 : 38
                                 visible:card.modelData.kind!=="artist";opacity:revealed ? 1 : 0
                                 Behavior on opacity {NumberAnimation {duration:150}}
                                 transform:Translate {y:cardPlay.revealed ? 0 : 4;Behavior on y {NumberAnimation {duration:150}}}
                                 busy:app.vm.pendingKey===card.modelData.key && !!app.vm.queueLoading
-                                onClicked:backend.command("play",{key:card.modelData.key})
+                                onClicked:feed.playCard(card.modelData)
                             }
                         }
                         Item {width:1;height:12}

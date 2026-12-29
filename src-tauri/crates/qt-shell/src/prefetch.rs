@@ -57,7 +57,7 @@ impl Backend {
             .as_ref()
             .filter(|_| snapshot.player_generation == Some(player_generation))
             .and_then(|q| q.items.get(snapshot.index + 1))
-            .filter(|item| item.source.as_deref() != Some("local"))
+            .filter(|item| item.source.as_deref() != Some("local") && !self.blocked(item))
             .map(|item| Target {
                 account,
                 playback: snapshot.playback_generation,

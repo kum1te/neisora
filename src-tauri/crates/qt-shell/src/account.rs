@@ -43,6 +43,8 @@ impl Drop for Reset<'_> {
 }
 impl Backend {
     async fn invalidate_account(&self) -> Result<(), String> {
+        self.player.diagnostics.clear();
+        state(json!({"diagnostics":"","diagnosticEvents":[],"diagnosticsCopied":false}));
         self.page.fetch_add(1, Ordering::AcqRel);
         self.playback.fetch_add(1, Ordering::AcqRel);
         self.playback_changed.notify_waiters();
@@ -180,6 +182,15 @@ impl Backend {
         }
         .await;
         // Provider cookie values and browser paths never enter presentation/logs.
+        self.player.diagnostics.record(
+            neisora_core::diagnostics::Stage::Login,
+            if result.is_ok() {
+                neisora_core::diagnostics::Outcome::Ready
+            } else {
+                neisora_core::diagnostics::Outcome::Failed
+            },
+            result.as_ref().err().map(String::as_str),
+        );
         let message = if result.is_ok() {
             "YouTube Music подключён"
         } else if *cancelled.borrow() {

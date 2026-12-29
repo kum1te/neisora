@@ -121,9 +121,10 @@ mod linux {
                                 },
                             ]);
                             if row.lines().count() > 1 {
-                                authenticated |=
-                                    matches!(name.as_str(), "SAPISID" | "__Secure-3PAPISID")
-                                        && !value.is_empty();
+                                authenticated |= matches!(
+                                    name.as_str(),
+                                    "SAPISID" | "__Secure-3PAPISID" | "__Secure-1PAPISID"
+                                ) && !value.is_empty();
                                 jar.extend(
                                     row.lines()
                                         .skip(1)
