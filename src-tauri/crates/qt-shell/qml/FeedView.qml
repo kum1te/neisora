@@ -8,6 +8,13 @@ Flickable {
     id:feed
     objectName:"feedView"
     required property var app
+    function currentPlaylist(item) {
+        return !!item.playlist && item.playlist===app.vm.playingPlaylist && !!app.vm.active
+    }
+    function playCard(item) {
+        if(currentPlaylist(item)) backend.command("toggle")
+        else backend.command("play",{key:item.key})
+    }
     property var shelfOffsets:({})
     readonly property bool hasFeed:!app.loading && !app.vm.feedError && app.sections.length>0
     readonly property bool collectionActions:!app.loading && app.page==="collection" && !!app.vm.collection?.browseId && !!app.vm.authenticated
@@ -16,6 +23,10 @@ Flickable {
     contentWidth:width;contentHeight:flow.implicitHeight
     clip:true;boundsBehavior:Flickable.StopAtBounds
     onMovementStarted:app.dismissContextMenus()
+    onMovementEnded:{
+        if ((app.page==="home" || app.page==="overview") && moreFeed.visible && !moreFeed.busy && contentY+height>=contentHeight-320)
+            backend.command("more-feed")
+    }
     onContentYChanged:app.dismissContextMenus()
     property var positions:({})
     property string navigationKey:""
@@ -44,6 +55,32 @@ Flickable {
         const bottom=top+control.height+12
         if(top<contentY)contentY=Math.max(0,top)
         else if(bottom>contentY+height)contentY=Math.min(Math.max(0,contentHeight-height),bottom-height)
+    }
+    Component {
+        id:categories
+        Column {
+            id:categoryShelf
+            readonly property var dataRow:parent.sectionData
+            spacing:12
+            SectionHeading {width:parent.width;mobile:app.mobile;visible:!!categoryShelf.dataRow.title;section:categoryShelf.dataRow;number:categoryShelf.parent.index}
+            Flow {
+                width:parent.width
+                spacing:9
+                Repeater {
+                    model:categoryShelf.dataRow.items
+                    UiButton {
+                        required property var modelData
+                        objectName:"category-"+modelData.key
+                        width:Math.min(implicitWidth,parent.width)
+                        text:modelData.title
+                        font.pixelSize:13
+                        palette.buttonText:Theme.text
+                        onVisualFocusChanged:if(visualFocus)feed.revealControl(this)
+                        onClicked:app.perform(modelData)
+                    }
+                }
+            }
+        }
     }
     component ShelfArrow: IconButton {
         id:arrow
@@ -80,7 +117,7 @@ Flickable {
                 property bool inViewport:visible && feed.visible && y+height>feed.contentY-300 && y<feed.contentY+feed.height+300
                 visible:feed.hasFeed
                 width:feed.width;height:visible && item ? item.implicitHeight+34 : 0
-                sourceComponent:sectionData.cards ? feedSection : songSection
+                sourceComponent:sectionData.items.length && sectionData.items.every(i=>i.kind==="navigation") ? categories : sectionData.again ? againSection : sectionData.cards && app.page!=="search" ? feedSection : songSection
             }
         }
         Item {width:feed.width;height:moreFeed.visible ? moreFeed.height+25 : 0
@@ -193,7 +230,7 @@ Flickable {
                     T {width:parent.width;text:app.featured.subtitle || Theme.t("Включай и оставайся в своём ритме.");font.pixelSize:12;color:app.frosted ? Theme.mix(Theme.text,Theme.surface,.76) : Theme.muted;height:implicitHeight;verticalAlignment:Text.AlignVCenter;lineHeightMode:Text.FixedHeight;lineHeight:21.6;maximumLineCount:2;wrapMode:Text.WordWrap}
                     Item {width:1;height:24}
                     Flow {width:parent.width;spacing:10
-                        UiButton {text:Theme.t("Слушать");primary:true;enabled:!app.vm.resolving && !app.vm.queueLoading;icon.source:"qrc:/icons/play-filled.svg";icon.width:17;icon.height:17;implicitHeight:app.frosted ? 43 : 41;onClicked:backend.command("play",{key:app.featured.key})}
+                        UiButton {readonly property bool playing:feed.currentPlaylist(app.featured) && !app.vm.paused;text:playing ? Theme.t("Пауза") : Theme.t("Слушать");primary:true;enabled:!app.vm.resolving && !app.vm.queueLoading;icon.source:playing ? "qrc:/icons/pause-filled.svg" : "qrc:/icons/play-filled.svg";icon.width:17;icon.height:17;implicitHeight:app.frosted ? 43 : 41;onClicked:feed.playCard(app.featured)}
                         UiButton {text:Theme.t("Открыть подборку");iconOnRight:true;icon.source:"qrc:/icons/arrow-up-right.svg";icon.width:15;icon.height:15;implicitHeight:39;onClicked:backend.command("browse",{key:app.featured.key})}
                     }
                 }
@@ -313,14 +350,16 @@ Flickable {
                             IconButton {
                                 id:cardPlay
                                 objectName:"cardPlay-"+card.modelData.key
-                                readonly property bool revealed:app.frosted || card.hovered || card.focusedWithin
+                                readonly property bool playing:feed.currentPlaylist(card.modelData) && !app.vm.paused
+                                enabled:!app.vm.resolving && !app.vm.queueLoading
+                                readonly property bool revealed:playing || app.frosted || card.hovered || card.focusedWithin
                                 anchors.bottom:parent.bottom;anchors.right:parent.right;anchors.margins:9
-                                prominent:true;glyph:"play-filled";text:Theme.t("Слушать");implicitWidth:app.frosted ? 34 : 38
+                                prominent:true;glyph:playing ? "pause-filled" : "play-filled";text:playing ? Theme.t("Пауза") : Theme.t("Слушать");implicitWidth:app.frosted ? 34 : 38
                                 visible:card.modelData.kind!=="artist";opacity:revealed ? 1 : 0
                                 Behavior on opacity {NumberAnimation {duration:150}}
                                 transform:Translate {y:cardPlay.revealed ? 0 : 4;Behavior on y {NumberAnimation {duration:150}}}
                                 busy:app.vm.pendingKey===card.modelData.key && !!app.vm.queueLoading
-                                onClicked:backend.command("play",{key:card.modelData.key})
+                                onClicked:feed.playCard(card.modelData)
                             }
                         }
                         Item {width:1;height:12}
@@ -359,6 +398,129 @@ Flickable {
         background:Rectangle {radius:height/2;color:tab.hovered ? Theme.surface : tab.selected ? Qt.alpha(Theme.accent,.12) : "transparent";border.width:1;border.color:tab.selected ? Theme.accent : Theme.line}
         Rectangle {anchors.fill:parent;anchors.margins:-6;radius:height/2;color:"transparent";border.width:2;border.color:Theme.accent;visible:tab.visualFocus}
     }
+    Component {
+        id: againSection
+        Column {
+            id: again
+            objectName:"listenAgain"
+            width:feed.width
+            spacing:14
+            readonly property var entries:parent.sectionData.items
+            readonly property int pages:Math.ceil(entries.length/9)
+            readonly property bool compactTiles:width<670
+            property int page:0
+            onPagesChanged:page=Math.max(0,Math.min(page,pages-1))
+            RowLayout {
+                width:parent.width
+                SectionHeading {
+                    Layout.fillWidth:true
+                    section:again.parent.sectionData
+                    mobile:app.mobile
+                    showNumber:false
+                }
+                ShelfArrow {
+                    objectName:"againPrevious"
+                    visible:again.pages>1; enabled:again.page>0
+                    glyph:"chevron-left";text:Theme.t("Листать назад")
+                    onClicked:again.page--
+                }
+                ShelfArrow {
+                    objectName:"againNext"
+                    visible:again.pages>1; enabled:again.page+1<again.pages
+                    glyph:"chevron-right";text:Theme.t("Листать вперёд")
+                    onClicked:again.page++
+                }
+            }
+            Item {
+                id:slider
+                width:parent.width;clip:true
+                readonly property int gap:again.compactTiles ? 6 : 10
+                readonly property int rows:Math.min(3,Math.ceil(again.entries.length/3))
+                height:rows*(again.compactTiles ? Math.floor((width-2*gap)/3) : 72)+Math.max(0,rows-1)*gap
+                Row {
+                    property real displayedPage:again.page
+                    x:-displayedPage*slider.width
+                    Behavior on displayedPage {enabled:!Theme.reducedMotion;NumberAnimation {duration:255;easing.type:Easing.OutCubic}}
+                    Repeater {
+                        model:again.pages
+                        Grid {
+                            id:tiles
+                            required property int index
+                            width:slider.width;columns:3
+                            enabled:index===again.page
+                            property bool requested:false
+                            onEnabledChanged:if(enabled)requested=true
+                            Component.onCompleted:if(enabled)requested=true
+                            spacing:again.compactTiles ? 6 : 10
+                            readonly property int tileWidth:Math.floor((width-2*spacing)/3)
+                            Repeater {
+                                model:again.entries.slice(tiles.index*9,tiles.index*9+9)
+                                delegate: ItemDelegate {
+                                    id:tile
+                                    required property var modelData
+                                    objectName:"again-"+modelData.key
+                                    width:tiles.tileWidth
+                                    height:again.compactTiles ? width : 72
+                                    hoverEnabled:true
+                                    padding:0
+                                    Accessible.name:modelData.title
+                                    onClicked:app.perform(modelData)
+                                    onVisualFocusChanged:if(visualFocus)feed.revealControl(tile)
+                                    background:Rectangle {
+                                        color:tile.hovered ? Qt.alpha(Theme.accent,.14) : Theme.surface
+                                        radius:10
+                                        border.color:tile.visualFocus ? Theme.accent : Theme.line
+                                        border.width:tile.visualFocus ? 2 : 1
+                                    }
+                                    contentItem:Item {
+                                        Cover {
+                                            id:againCover
+                                            anchors.verticalCenter:parent.verticalCenter
+                                            x:again.compactTiles ? 0 : 7
+                                            width:again.compactTiles ? parent.width : 58;height:width
+                                            imageKey:tiles.requested ? tile.modelData.image || "" : ""
+                                            pixelSize:again.compactTiles ? 192 : 96
+                                            placeholderGradient:true
+                                            radius:again.compactTiles ? 10 : 6
+                                            outlineColor:Theme.accent
+                                            outlineWidth:tile.visualFocus ? 2 : 0
+                                            Rectangle {
+                                                visible:again.compactTiles;anchors.fill:parent;radius:parent.radius
+                                                gradient:Gradient {
+                                                    GradientStop { position:0.35;color:"transparent" }
+                                                    GradientStop { position:1;color:"#ed08080d" }
+                                                }
+                                            }
+                                        }
+                                        Column {
+                                            x:again.compactTiles ? 8 : 77
+                                            y:again.compactTiles ? parent.height-height-8 : (parent.height-height)/2
+                                            width:Math.max(1,parent.width-x-10)
+                                            spacing:5
+                                            T {width:parent.width;text:tile.modelData.title || "";font.weight:Font.DemiBold;font.pixelSize:again.compactTiles ? 12 : 13;color:again.compactTiles ? "white" : Theme.text}
+                                            T {width:parent.width;text:tile.modelData.subtitle || "";visible:!again.compactTiles && !!text;font.pixelSize:11;color:Theme.muted}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            PageIndicator {
+                anchors.horizontalCenter:parent.horizontalCenter
+                visible:count>1;interactive:true
+                count:again.pages
+                currentIndex:again.page
+                onCurrentIndexChanged:if(currentIndex>=0 && currentIndex<again.pages)again.page=currentIndex
+                delegate:Rectangle {
+                    required property int index
+                    implicitWidth:7;implicitHeight:7;radius:4
+                    color:index===again.page ? Theme.accent : Qt.alpha(Theme.text,.25)
+                }
+            }
+        }
+    }
     Component {id:songSection;Column {
         id:section
         property var sectionData:parent.sectionData || ({items:[]})
@@ -373,21 +535,21 @@ Flickable {
         SectionHeading {fallbackTitle:app.page==="search" ? Theme.t("Результаты") : Theme.t("Треки");mobile:app.mobile;width:parent.width;section:section.sectionData;number:section.parent.index}
         Item {
             id:tracksRegion
-            readonly property int rowCount:Math.ceil(section.sectionData.items.length/(app.twoColumns ? 2 : 1))
+            readonly property int rowCount:section.sectionData.items.length
             width:parent.width;height:rowCount*Theme.songRowHeight+Math.max(0,rowCount-1)*Theme.trackRowGap
             ListView {
                 id:tracks
                 property real offset:Math.max(0,Math.min(tracksRegion.height-height,feed.contentY-section.absoluteY-tracksRegion.y-200))
                 y:offset;width:parent.width;height:Math.min(tracksRegion.height,feed.height+400)
                 contentY:offset;clip:true;interactive:false;reuseItems:true;cacheBuffer:116;spacing:Theme.trackRowGap
-                model:section.inViewport ? Math.ceil(section.sectionData.items.length/(app.twoColumns ? 2 : 1)) : 0
-                delegate:Row {
-                    id:pair
+                model:section.inViewport ? section.sectionData.items.length : 0
+                delegate:TrackRow {
                     required property int index
-                    width:tracks.width;height:Theme.songRowHeight;spacing:20
-                    property int first:index*(app.twoColumns ? 2 : 1)
-                    TrackRow {width:app.twoColumns ? (tracks.width-20)/2 : tracks.width;app:feed.app;entry:section.sectionData.items[pair.first] || ({});playlistCanMoveUp:section.canMove(pair.first,true);playlistCanMoveDown:section.canMove(pair.first,false)}
-                    TrackRow {width:(tracks.width-20)/2;visible:app.twoColumns && pair.first+1<section.sectionData.items.length;app:feed.app;entry:section.sectionData.items[pair.first+1] || ({});playlistCanMoveUp:section.canMove(pair.first+1,true);playlistCanMoveDown:section.canMove(pair.first+1,false)}
+                    width:tracks.width;height:Theme.songRowHeight
+                    app:feed.app
+                    entry:section.sectionData.items[index] || ({})
+                    playlistCanMoveUp:section.canMove(index,true)
+                    playlistCanMoveDown:section.canMove(index,false)
                 }
             }
         }

@@ -47,12 +47,52 @@ impl Backend {
                 });
                 #[cfg(target_os="linux")]
                 {let mut media=this.media_state.write().unwrap_or_else(std::sync::PoisonError::into_inner);if media.id==item.id{media.cover=url.to_string();}}
-                publish(json!({"type":"artwork","key":item.image,"url":ui_artwork_url(&url,&path),"size":1024,"priority":1}));
+                publish(json!({"type":"artwork","key":item.image,"url":ui_artwork_url(&url,&path),"size":1024,"priority":2}));
             }
         });
     }
+    pub(super) fn preview_cover(self: &Arc<Self>, item: &Item) {
+        if item.source.as_deref() == Some("local")
+            || !(item.kind == "song"
+                || item.is_music_video
+                || item.endpoint.pointer("/watchEndpoint/videoId").is_some())
+            || !(item.image.contains("ytimg.com") || item.image.contains("yt3."))
+            || item.subtitle.is_empty()
+        {
+            return;
+        }
+        let account = self.api.session_generation();
+        let flight = format!("preview:{account}:{}", item.image);
+        {
+            let mut flights = self.images.lock().unwrap();
+            if flights.iter().filter(|k| k.starts_with("preview:")).count() >= 48
+                || !flights.insert(flight.clone())
+            {
+                return;
+            }
+        }
+        let this = self.clone();
+        let item = item.clone();
+        self.runtime.spawn(async move{
+            if let Some(recording)=this.recordings.preview(&this.api,&item,account).await {
+                if this.api.session_generation()==account && !recording.image.is_empty(){
+                    if let Ok(path)=this.artwork.load_large(&recording.image).await {
+                        if let Ok(url)=url::Url::from_file_path(&path){
+                            if this.api.session_generation()==account{
+                                publish(json!({"type":"artwork","key":item.image,"url":ui_artwork_url(&url,&path),"size":1024,"priority":1}));
+                            }
+                        }
+                    }
+                }
+            }
+            this.images.lock().unwrap().remove(&flight);
+        });
+    }
     pub(super) fn image(self: &Arc<Self>, item: &Item) {
-        self.image_sized(item, false);
+        // Video covers are resolved on demand by the visible Cover delegate.
+        if !(item.image.contains("ytimg.com") || item.image.contains("yt3.")) {
+            self.image_sized(item, false);
+        }
     }
     pub(super) fn image_sized(self: &Arc<Self>, item: &Item, large: bool) {
         let local = item.source.as_deref() == Some("local");

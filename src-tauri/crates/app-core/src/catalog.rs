@@ -19,6 +19,7 @@ pub struct Recording {
 pub struct Cache {
     values: Mutex<HashMap<String, (Instant, Option<Recording>)>>,
     gate: Semaphore,
+    preview_gate: Semaphore,
     flights: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 impl Default for Cache {
@@ -26,6 +27,7 @@ impl Default for Cache {
         Self {
             values: Mutex::new(HashMap::new()),
             gate: Semaphore::new(2),
+            preview_gate: Semaphore::new(2),
             flights: Mutex::new(HashMap::new()),
         }
     }
@@ -88,11 +90,42 @@ impl Cache {
         duration: f64,
         music_video: bool,
     ) -> Option<Recording> {
-        if !duration.is_finite() || duration <= 0.0 || title.len() > 1000 || artist.len() > 1000 {
+        self.lookup(api, title, artist, duration, music_video, None)
+            .await
+    }
+    pub async fn preview(&self, api: &Api, item: &model::Item, account: u64) -> Option<Recording> {
+        let duration = seconds(&item.duration)
+            .or_else(|| item.subtitle.split('•').find_map(|s| seconds(s.trim())))
+            .unwrap_or_default();
+        self.lookup(
+            api,
+            &item.title,
+            &item.subtitle,
+            duration,
+            item.is_music_video,
+            Some(account),
+        )
+        .await
+    }
+    async fn lookup(
+        &self,
+        api: &Api,
+        title: &str,
+        artist: &str,
+        duration: f64,
+        music_video: bool,
+        preview: Option<u64>,
+    ) -> Option<Recording> {
+        if !duration.is_finite()
+            || (duration <= 0.0 && preview.is_none())
+            || title.len() > 1000
+            || artist.len() > 1000
+        {
             return None;
         }
         let key = format!(
-            "{}|{}|{}|{}",
+            "{}|{preview:?}|{}|{}|{}|{}",
+            api.session_generation(),
             lyrics::normalized(title),
             lyrics::normalized(artist),
             duration.round(),
@@ -125,7 +158,12 @@ impl Cache {
         if let Some(value) = cached().await {
             return value;
         }
-        let _permit = tokio::time::timeout(Duration::from_secs(1), self.gate.acquire())
+        let (gate, wait) = if preview.is_some() {
+            (&self.preview_gate, 15)
+        } else {
+            (&self.gate, 1)
+        };
+        let _permit = tokio::time::timeout(Duration::from_secs(wait), gate.acquire())
             .await
             .ok()?
             .ok()?;
@@ -134,7 +172,7 @@ impl Cache {
         }
         let value = tokio::time::timeout(
             Duration::from_secs(5),
-            self.fetch(api, title, artist, duration, music_video),
+            self.fetch(api, title, artist, duration, music_video, preview),
         )
         .await
         .ok()
@@ -159,12 +197,26 @@ impl Cache {
         artist: &str,
         duration: f64,
         music_video: bool,
+        preview: Option<u64>,
     ) -> Option<Recording> {
         let identities = lyrics::identities(title, artist);
         let mut identified = None;
         for (name, performer) in identities.iter().take(2) {
             let query = format!("{} {}", lyrics::primary_artist(performer), name);
-            let feed = api.search(query).await.ok();
+            let feed = if let Some(epoch) = preview {
+                // Only query Music's song catalog for visible video thumbnails.
+                let data = api
+                    .request_for_session(
+                        "search",
+                        serde_json::json!({"query":query,"params":"EgWKAQIIAWoMEA4QChADEAQQCRAF"}),
+                        epoch,
+                    )
+                    .await
+                    .ok()?;
+                Some(model::search_feed(&data, false))
+            } else {
+                api.search(query).await.ok()
+            };
             if let Some(feed) = feed {
                 let found = feed
                     .sections
@@ -173,10 +225,17 @@ impl Cache {
                     .filter_map(|item| {
                         let actual = seconds(&item.duration)
                             .or_else(|| item.subtitle.split('•').find_map(|s| seconds(s.trim())))?;
+                        if duration == 0.0
+                            && (lyrics::normalized(performer)
+                                != lyrics::normalized(lyrics::performer(&item.subtitle))
+                                || item.is_music_video)
+                        {
+                            return None;
+                        }
                         if !matches(
                             name,
                             performer,
-                            duration,
+                            if duration == 0.0 { actual } else { duration },
                             &item.title,
                             &item.subtitle,
                             actual,
@@ -221,6 +280,9 @@ impl Cache {
                     identified = Some(recording);
                 }
             }
+        }
+        if preview.is_some() {
+            return None;
         }
         let (name, performer) = identities.last()?;
         let external = self

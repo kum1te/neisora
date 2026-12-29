@@ -1,6 +1,89 @@
 use super::*;
 use std::time::{Duration, Instant};
 
+const AGAIN: &str = "Послушать ещё раз";
+
+// Only suppress dedicated video shelves. Mixed music recommendations, search
+// and playlists can legitimately contain a video as the only available track.
+fn music_home(feed: &mut Feed) {
+    feed.sections.retain(|section| {
+        let title = section.title.trim().to_lowercase().replace('ё', "е");
+        let video_shelf = title.split(|c: char| !c.is_alphanumeric()).any(|word| {
+            matches!(
+                word,
+                "видеоклипы" | "видеоклипов" | "клипы" | "клипов" | "videos"
+            )
+        }) || matches!(title.as_str(), "видео" | "music video");
+        !video_shelf && section.items.iter().any(|i| !i.is_music_video)
+    });
+}
+fn is_again(title: &str) -> bool {
+    matches!(
+        title.trim().to_lowercase().replace('ё', "е").as_str(),
+        "listen again"
+            | "play again"
+            | "послушать еще раз"
+            | "послушайте еще раз"
+            | "слушать снова"
+            | "слушать еще раз"
+            | "послушайте снова"
+    )
+}
+
+fn add_again(home: &mut Feed, history: Option<Feed>, turn: usize, blocked: impl Fn(&Item) -> bool) {
+    if !home.authenticated {
+        return;
+    }
+    let native = home
+        .sections
+        .iter()
+        .position(|section| is_again(&section.title));
+    let mut pool = native
+        .map(|index| home.sections.remove(index).items)
+        .unwrap_or_default();
+    if let Some(history) = history.filter(|f| f.authenticated) {
+        pool.extend(
+            history
+                .sections
+                .into_iter()
+                .flat_map(|s| s.items)
+                .filter(|i| i.kind == "song")
+                .take(60),
+        );
+    }
+    let mut seen = HashSet::new();
+    pool.retain(|i| {
+        !i.id.is_empty()
+            && i.kind != "artist"
+            && i.available != Some(false)
+            && i.source.as_deref() != Some("local")
+            && !blocked(i)
+            && seen.insert(i.id.clone())
+    });
+    if pool.is_empty() {
+        return;
+    }
+    // Keep the first few provider picks anchored and vary the remaining page.
+    let pinned = pool.len().saturating_sub(2).min(3);
+    let tail = &mut pool[pinned..];
+    let step = if tail.len() > 6 { 4 } else { 1 };
+    tail.rotate_left(turn.wrapping_mul(step) % tail.len());
+    pool.truncate(27);
+    let after_filters = home
+        .sections
+        .iter()
+        .take_while(|s| s.items.iter().all(|i| i.kind == "navigation"))
+        .count();
+    home.sections.insert(
+        after_filters,
+        neisora_core::model::Section {
+            title: AGAIN.into(),
+            subtitle: String::new(),
+            items: pool,
+        },
+    );
+}
+
 const TAB_TTL: Duration = Duration::from_secs(300);
 
 struct CachedTab {
@@ -83,6 +166,7 @@ pub(super) struct Navigation {
     entries: Vec<Target>,
     tabs: Tabs,
     cursor: usize,
+    home_turn: usize,
 }
 impl Navigation {
     pub(super) fn invalidate_tabs(&mut self) {
@@ -91,9 +175,16 @@ impl Navigation {
     }
 
     pub(super) fn refreshes_playlist_changes(&self) -> bool {
-        self.entries
-            .get(self.cursor)
-            .is_some_and(|target| matches!(target.action.as_str(), "browse" | "library"))
+        self.entries.get(self.cursor).is_some_and(|target| {
+            matches!(target.action.as_str(), "browse" | "library")
+                || (target.action == "search"
+                    && matches!(
+                        neisora_core::sharing::parse_link(
+                            target.args["query"].as_str().unwrap_or_default()
+                        ),
+                        Ok(Some(neisora_core::sharing::Link::Collection(_)))
+                    ))
+        })
     }
     pub(super) fn showing_history(&self) -> bool {
         self.entries
@@ -102,6 +193,7 @@ impl Navigation {
     }
 }
 pub(super) struct FeedState {
+    home: bool,
     pub request: u64,
     pub account: u64,
     pub continuation: Option<Value>,
@@ -163,7 +255,7 @@ impl Backend {
             return Ok(());
         }
         feed.busy = false;
-        let next = match result {
+        let mut next = match result {
             Ok(next) => next,
             Err(_) => {
                 self.view_state(request, json!({"moreLoading":false}));
@@ -171,6 +263,9 @@ impl Backend {
                 return Ok(());
             }
         };
+        if feed.home {
+            music_home(&mut next);
+        }
         let mut shown = Vec::new();
         let mut catalog = self.catalog.lock().unwrap();
         if self.page.load(Ordering::Acquire) != request {
@@ -197,7 +292,7 @@ impl Backend {
             }
         }
         feed.sections += next.sections.len();
-        feed.continuation = next.continuation;
+        feed.continuation = next.continuation.filter(|token| token != &endpoint);
         // Append model rows rather than resetting the list and its scroll anchor.
         for section in shown {
             publish(
@@ -295,6 +390,9 @@ impl Backend {
                     account,
                 });
             if action == "refresh" {
+                if target.action == "home" {
+                    navigation.home_turn = navigation.home_turn.wrapping_add(1);
+                }
                 if let Some(key) = Tabs::key(&target.action, &target.args) {
                     navigation.tabs.entries.remove(&key);
                 }
@@ -317,6 +415,25 @@ impl Backend {
             self.load_feed(&target.action, target.args, request).await
         }
     }
+    async fn home_feed(&self, account: u64, authenticated: bool) -> Result<Feed, String> {
+        let turn = self.navigation.lock().unwrap().home_turn;
+        let home = self.api.browse(json!({"browseId":"FEmusic_home"}));
+        if !authenticated {
+            return home.await;
+        }
+        let recent =
+            tokio::time::timeout(Duration::from_millis(2500), self.api.recent_music(account));
+        let (home, recent) = tokio::join!(home, recent);
+        let mut home = home?;
+        if self.api.session_generation() != account {
+            return Err("Сессия изменилась".into());
+        }
+        add_again(&mut home, recent.ok().and_then(Result::ok), turn, |i| {
+            self.blocked(i)
+        });
+        Ok(home)
+    }
+
     pub(super) async fn load_feed(
         self: Arc<Self>,
         action: &str,
@@ -413,14 +530,28 @@ impl Backend {
                     if query.is_empty() || query.len() > 512 {
                         return Err("Некорректный запрос".into());
                     }
-                    self.view_state(request,
-                    json!({"page":"search","title":format!("Поиск: {query}"),"loading":true,"status":"Ищем музыку…","sections":[]}),
-                );
-                    (
-                        "search",
-                        format!("Поиск: {query}"),
-                        self.api.search(query).await,
-                    )
+                    let link = neisora_core::sharing::parse_link(&query);
+                    let page =
+                        if matches!(link, Ok(Some(neisora_core::sharing::Link::Collection(_)))) {
+                            "collection"
+                        } else {
+                            "search"
+                        };
+                    let mut heading = if matches!(link, Ok(None)) {
+                        format!("Поиск: {query}")
+                    } else {
+                        "YouTube Music".to_owned()
+                    };
+                    self.view_state(request,json!({"page":page,"title":heading,"loading":true,"status":"Ищем музыку…","sections":[]}));
+                    let result = self.api.search(query).await;
+                    if page == "collection" {
+                        if let Ok(feed) = &result {
+                            if !feed.title.is_empty() {
+                                heading = feed.title.clone()
+                            }
+                        }
+                    }
+                    (page, heading, result)
                 }
                 "browse" => {
                     let item: Item = serde_json::from_value(args["entry"].clone())
@@ -451,7 +582,12 @@ impl Backend {
                     (
                         "home",
                         "Для тебя".into(),
-                        self.api.browse(json!({"browseId":"FEmusic_home"})).await,
+                        self.home_feed(account, authenticated)
+                            .await
+                            .map(|mut feed| {
+                                music_home(&mut feed);
+                                feed
+                            }),
                     )
                 }
             };
@@ -461,9 +597,23 @@ impl Backend {
             if self.api.session_generation() != account {
                 return Ok(());
             }
+            let stage = if action == "search" {
+                neisora_core::diagnostics::Stage::Search
+            } else {
+                neisora_core::diagnostics::Stage::Browse
+            };
+            self.player.diagnostics.record(
+                stage,
+                if result.is_ok() {
+                    neisora_core::diagnostics::Outcome::Ready
+                } else {
+                    neisora_core::diagnostics::Outcome::Failed
+                },
+                result.as_ref().err().map(String::as_str),
+            );
             let feed = match result {
                 Ok(feed) => Arc::new(feed),
-                Err(_) => {
+                Err(error) => {
                     let authenticated = self.api.authenticated().await;
                     if self.api.session_generation() != account {
                         return Ok(());
@@ -473,7 +623,7 @@ impl Backend {
                     self.view_state(request,json!({
                     "authenticated":authenticated,"loading":false,"feedError":true,
                     "hasMore":false,"moreLoading":false,
-                    "status":"Музыка пока не загрузилась. Проверь подключение и попробуй обновить страницу."
+                    "status":if error=="Некорректная ссылка YouTube"{"Некорректная ссылка YouTube"}else{"Музыка пока не загрузилась. Проверь подключение и попробуй обновить страницу."}
                 }));
                     return Ok(());
                 }
@@ -504,6 +654,7 @@ impl Backend {
                 return Ok(());
             }
             *active = Some(FeedState {
+                home: page == "home",
                 request,
                 account,
                 continuation: feed.continuation.clone(),
@@ -540,7 +691,7 @@ impl Backend {
                 items.push(shown);
             }
             if !items.is_empty() {
-                sections.push(json!({"title":section.title,"subtitle":section.subtitle,"cards":section.items.iter().any(|i|i.kind != "song"),"items":items}));
+                sections.push(json!({"again":page=="home" && section.title==AGAIN,"title":section.title,"subtitle":section.subtitle,"cards":section.items.iter().any(|i|i.kind != "song"),"items":items}));
             }
         }
         if self.page.load(Ordering::Acquire) != request {
@@ -571,6 +722,73 @@ impl Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_filters_video_sections_and_keeps_mixed_recommendations() {
+        let row = |name: &str| json!({"musicResponsiveListItemRenderer":{"title":name,"playlistItemData":{"videoId":"abcdefghijk"}}});
+        let shelf = |title: &str, items: Vec<Value>| json!({"musicShelfRenderer":{"title":title,"contents":items}});
+        let video = row("A (Official Music Video)");
+        let song = row("B");
+        let mut page = neisora_core::model::feed(
+            &json!({"contents":[
+              shelf("Новые видеоклипы",vec![song.clone()]),shelf("Recommended music videos",vec![song.clone()]),
+              shelf("Trending",vec![video.clone()]),shelf("Mix",vec![video,song])
+            ]}),
+            true,
+        );
+        music_home(&mut page);
+        assert_eq!(page.sections.len(), 1);
+        assert_eq!(page.sections[0].items.len(), 2);
+    }
+    #[test]
+    fn again_rotates_history_without_duplicates_or_banned_tracks() {
+        let feed = |title: &str, ids: Vec<usize>| {
+            let items = ids
+                .into_iter()
+                .map(|n| {
+                    json!({"musicResponsiveListItemRenderer":{
+                        "title":{"simpleText":format!("Song {n}")},
+                        "playlistItemData":{"videoId":format!("{n:011}")}
+                    }})
+                })
+                .collect::<Vec<_>>();
+            neisora_core::model::feed(
+                &json!({"contents":[{"musicShelfRenderer":{
+                    "title":{"simpleText":title},"contents":items
+                }}]}),
+                true,
+            )
+        };
+        let build = |turn| {
+            let mut home = feed("Listen again", vec![0, 1, 2]);
+            add_again(
+                &mut home,
+                Some(feed("Today", (0..40).collect())),
+                turn,
+                |i| i.title == "Song 6",
+            );
+            assert_eq!(home.sections.len(), 1);
+            let section = home.sections.remove(0);
+            assert_eq!(section.title, AGAIN);
+            assert_eq!(section.items.len(), 27);
+            let ids = section
+                .items
+                .into_iter()
+                .map(|i| i.title)
+                .collect::<Vec<_>>();
+            assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 27);
+            assert!(!ids.iter().any(|i| i == "Song 6"));
+            ids
+        };
+        let first = build(0);
+        let next = build(1);
+        assert_eq!(first[..3], next[..3]);
+        assert_ne!(first[..9], next[..9]);
+        let mut guest = feed("Other", vec![1]);
+        guest.authenticated = false;
+        add_again(&mut guest, Some(feed("Today", vec![2])), 1, |_| false);
+        assert_eq!(guest.sections[0].title, "Other");
+    }
 
     #[test]
     fn tab_cache_obeys_session_language_ttl_and_mutations() {
@@ -616,6 +834,7 @@ mod tests {
     #[test]
     fn collection_save_keeps_loaded_page_and_rejects_another_owner() {
         let mut feed = FeedState {
+            home: false,
             request: 7,
             account: 3,
             continuation: Some(json!({"continuation":"next-page"})),

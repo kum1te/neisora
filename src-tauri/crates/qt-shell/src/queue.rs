@@ -29,6 +29,7 @@ pub(super) fn presentation(snapshot: &QueueSnapshot<Arc<Queue>>, can_undo: bool)
     // A checkpoint keeps the partial marker but drops expiring continuation tokens.
     let partial = more || queue.is_some_and(|q| q.context["restoredPartial"] == true);
     json!({
+        "playingPlaylist":queue.and_then(|q|q.context["playlistId"].as_str()).unwrap_or_default(),
         "queueTitle": queue.map_or("Текущая очередь", |q| q.title.as_str()),
         "queueCount": items.len(),
         "queueExportCount": queue.map_or(0, |q| export_ids(q).count()),

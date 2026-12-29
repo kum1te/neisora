@@ -1,8 +1,15 @@
 ﻿[Setup]
 AppId=local.kumite.vesper
 AppName=neisora
-AppVersion=2.0.2
-AppVerName=neisora 2.0.2
+AppPublisher=neisora
+AppPublisherURL=https://github.com/kum1te/neisora
+AppSupportURL=https://github.com/kum1te/neisora/issues/new/choose
+AppUpdatesURL=https://github.com/kum1te/neisora/releases/latest
+VersionInfoVersion=2.0.3.0
+VersionInfoDescription=neisora Setup
+VersionInfoProductName=neisora
+AppVersion=2.0.3
+AppVerName=neisora 2.0.3
 DefaultDirName={localappdata}\Programs\neisora
 DefaultGroupName=neisora
 PrivilegesRequired=lowest
@@ -45,7 +52,11 @@ Type: files; Name: "{app}\neisora-qt.exe"; Check: IsPreviewUpgrade
 [Files]
 Source: "{#Bundle}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
 [Icons]
+Name: "{autodesktop}\neisora"; Filename: "{app}\neisora.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 Name: "{autoprograms}\neisora"; Filename: "{app}\neisora.exe"; WorkingDir: "{app}"
 
 [Run]

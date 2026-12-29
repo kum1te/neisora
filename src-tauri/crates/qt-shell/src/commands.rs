@@ -6,6 +6,23 @@ use serde_json::Value;
 #[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
 enum Command {
     Initialize,
+    BanArtist {
+        key: String,
+        artist: String,
+        #[serde(default)]
+        generation: String,
+    },
+    BanTrack {
+        key: String,
+        #[serde(default)]
+        generation: String,
+    },
+    UnbanTrack {
+        id: String,
+    },
+    EnableBans {
+        enabled: bool,
+    },
     Discord {
         id: String,
         enabled: bool,
@@ -99,6 +116,7 @@ enum Command {
     OpenShare,
     Diagnostics,
     CopyDiagnostics,
+    ExportDiagnostics,
     ClearDiagnostics,
     DismissNotice,
     Lyrics {
@@ -147,6 +165,9 @@ enum Command {
         id: String,
     },
     AudioRefresh,
+    CheckListening {
+        generation: String,
+    },
     ListeningSync {
         enabled: bool,
     },
@@ -309,7 +330,9 @@ pub(super) fn parse(raw: &[u8]) -> Option<(String, Value, Option<u64>)> {
         Command::Share { key, generation } => {
             bounded(&key, 128) && (key != "current" || generation.parse::<u64>().is_ok())
         }
-        Command::SaveCollection { generation, .. } => generation.parse::<u64>().is_ok(),
+        Command::CheckListening { generation } | Command::SaveCollection { generation, .. } => {
+            generation.parse::<u64>().is_ok()
+        }
         Command::PlaylistCreate {
             title,
             description,
@@ -415,6 +438,20 @@ pub(super) fn parse(raw: &[u8]) -> Option<(String, Value, Option<u64>)> {
             artist,
             album,
         } => [&query, &artist, &album].iter().all(|s| bounded(s, 512)),
+        Command::BanArtist {
+            key,
+            artist,
+            generation,
+        } => {
+            bounded(&artist, 256)
+                && !artist.is_empty()
+                && bounded(&key, 128)
+                && (key != "current" || generation.parse::<u64>().is_ok())
+        }
+        Command::UnbanTrack { id } => bounded(&id, 1024),
+        Command::BanTrack { key, generation } => {
+            bounded(&key, 128) && (key != "current" || generation.parse::<u64>().is_ok())
+        }
         Command::Play { key }
         | Command::Browse { key }
         | Command::PlaylistPick { key }

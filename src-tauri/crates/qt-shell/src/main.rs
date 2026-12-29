@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod account;
 mod actions;
+mod bans;
 mod commands;
 mod covers;
 mod discord;
@@ -89,7 +90,17 @@ fn image_key(item: &Item) -> std::borrow::Cow<'_, str> {
 
 fn present(item: &Item, key: &str) -> Value {
     let image = image_key(item);
-    json!({"key":key,"id":item.id,"title":item.title,"subtitle":item.subtitle,"image":image,"kind":item.kind,"duration":item.duration,"source":item.source,"liked":item.liked,"manual":item.manual,"available":item.available,"setVideoId":item.set_video_id,"opensPlayback":item.source.as_deref()==Some("local") || neisora_core::model::watch_payload(&item.endpoint).is_some(),"playable":item.kind == "song" || item.play.is_some()})
+    let playlist = if item.kind == "song" {
+        None
+    } else {
+        item.play
+            .as_ref()
+            .and_then(neisora_core::model::watch_payload)
+            .or_else(|| neisora_core::model::watch_payload(&item.endpoint))
+            .and_then(|v| v["playlistId"].as_str().map(str::to_owned))
+            .or_else(|| item.id.strip_prefix("VL").map(str::to_owned))
+    };
+    json!({"artists":bans::artists(&item.subtitle),"playlist":playlist,"key":key,"id":item.id,"title":item.title,"subtitle":item.subtitle,"image":image,"kind":item.kind,"duration":item.duration,"source":item.source,"liked":item.liked,"manual":item.manual,"available":item.available,"setVideoId":item.set_video_id,"opensPlayback":item.source.as_deref()==Some("local") || neisora_core::model::watch_payload(&item.endpoint).is_some(),"playable":item.kind == "song" || item.play.is_some()})
 }
 #[derive(Default)]
 struct Catalog {
@@ -137,7 +148,10 @@ struct Backend {
     settings_revision: AtomicU64,
     wallpaper_theme: Mutex<Option<neisora_core::appearance::Theme>>,
     audio_busy: AtomicBool,
+    bans: Mutex<bans::List>,
     listening_busy: AtomicBool,
+    history_check: AtomicU64,
+    history_head: Mutex<Option<(u64, String)>>,
     visualizer_revision: AtomicU64,
     visualizer_gate: tokio::sync::Mutex<()>,
     system_output: Mutex<String>,
@@ -302,7 +316,7 @@ impl Backend {
         );
         self.image(item);
         self.play_state(generation,
-            json!({"current":self.current_presentation(item),"playbackGeneration":generation.to_string(),"likeBusy":false,"position":0,"duration":0,"playerStatus":"Подключаем трек…","buffering":true,"resolving":true,"active":false}),
+            json!({"historyCheck":"","historyChecking":false,"current":self.current_presentation(item),"playbackGeneration":generation.to_string(),"likeBusy":false,"position":0,"duration":0,"playerStatus":"Подключаем трек…","buffering":true,"resolving":true,"active":false}),
         );
         self.load_like(item);
     }
@@ -313,8 +327,11 @@ impl Backend {
         intent: u64,
     ) -> Result<(), String> {
         match action.as_str() {
+            "ban-track" | "ban-artist" | "unban-track" | "enable-bans" => {
+                return self.change_bans(&action, &args, intent).await
+            }
             "like" | "share" | "copy-share" | "open-share" | "diagnostics" | "copy-diagnostics"
-            | "clear-diagnostics" | "dismiss-notice" => {
+            | "export-diagnostics" | "clear-diagnostics" | "dismiss-notice" => {
                 return self.actions_command(&action, &args).await;
             }
             "lyrics" | "lyric-versions" | "lyric-preview" | "lyric-select" | "lyric-reset"
@@ -412,6 +429,7 @@ impl Backend {
             | "follow-wallpaper"
             | "audio-output"
             | "audio-refresh"
+            | "check-listening"
             | "listening-sync"
             | "sleep" => {
                 return self.settings_command(&action, &args, intent).await;
@@ -565,7 +583,11 @@ impl Backend {
                 }
             }
             "toggle" => {
-                if self.player.snapshot().await.active {
+                if self.player.snapshot().await.active
+                    && !self
+                        .item_for_key("current")
+                        .is_some_and(|i| self.blocked(&i))
+                {
                     self.player.control("toggle".into(), None).await?;
                 } else {
                     self.resume(intent).await?;
@@ -692,6 +714,7 @@ impl Backend {
                 let item = cached.or_else(|| self.owner.find_item(|item| image_key(item) == raw));
                 if let Some(item) = item {
                     self.image_sized(&item, args["large"].as_bool() == Some(true));
+                    self.preview_cover(&item);
                 }
             }
             "smoke-play" if self.smoke => {
@@ -1044,8 +1067,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Проверки --capture-dir требуют отдельного preview-профиля".into());
     }
     // Package checks and captures always use the disposable preview profile.
-    let production_profile = production_profile
-        || (cfg!(feature = "stable") && !check_package && capture.is_empty());
+    let production_profile =
+        production_profile || (cfg!(feature = "stable") && !check_package && capture.is_empty());
     let qml = qml_entry(
         &args,
         production_profile,
@@ -1142,6 +1165,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Некорректный публичный ID".into());
     }
     let this = Arc::new(Backend {
+        bans: Mutex::new(bans::List::load(&directory)?),
         api,
         player: player.clone(),
         owner: Arc::new(QueueOwner::default()),
@@ -1168,6 +1192,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         wallpaper_theme: Mutex::new(None),
         audio_busy: AtomicBool::new(false),
         listening_busy: AtomicBool::new(false),
+        history_check: AtomicU64::new(0),
+        history_head: Mutex::new(None),
         visualizer_revision: AtomicU64::new(0),
         visualizer_gate: tokio::sync::Mutex::new(()),
         system_output: Mutex::default(),
@@ -1310,15 +1336,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                 }
                 PlayerEvent::TrackEnded { generation } => {
-                    if event_backend.owner.shared_snapshot().player_generation == Some(generation) {
-                        event_backend.discord.clear();
-                    }
-                    let action = event_backend
-                        .owner
-                        .advance_from_player(generation, event_backend.repeat_mode());
                     let intent = event_backend.playback.load(Ordering::Acquire);
                     let backend = event_backend.clone();
                     tokio::spawn(async move {
+                        let guard = backend.transitions.lock().await;
+                        if backend.playback.load(Ordering::Acquire) != intent
+                            || backend.owner.shared_snapshot().player_generation != Some(generation)
+                            || backend.player.generation() != generation
+                        {
+                            return;
+                        }
+                        backend.discord.clear();
+                        let action = backend
+                            .owner
+                            .advance_from_player(generation, backend.repeat_mode());
+                        drop(guard);
                         if let Err(error) = backend.execute(action, intent).await {
                             if !error.starts_with("qt_player:") {
                                 failure();

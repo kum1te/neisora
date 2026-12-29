@@ -118,6 +118,55 @@ fn producer_player_payload(id: &str, timestamp: Option<u64>) -> Option<Value> {
     Some(payload)
 }
 #[cfg(feature = "native-extractor")]
+fn needs_music_formats(response: &Value) -> bool {
+    response["playabilityStatus"]["status"] != "OK"
+        || !response["streamingData"]["adaptiveFormats"]
+            .as_array()
+            .is_some_and(|items| {
+                items.iter().any(|f| {
+                    f["mimeType"]
+                        .as_str()
+                        .is_some_and(|mime| mime.starts_with("audio/"))
+                })
+            })
+}
+
+#[cfg(feature = "native-extractor")]
+fn retry_music_player(response: &Value) -> bool {
+    match response["playabilityStatus"]["status"].as_str() {
+        Some("ERROR" | "UNPLAYABLE") => true,
+        Some("OK") => needs_music_formats(response),
+        _ => false,
+    }
+}
+
+#[cfg(feature = "native-extractor")]
+fn observe_player(
+    log: &crate::diagnostics::Diagnostics,
+    stage: crate::diagnostics::Stage,
+    data: &Value,
+) {
+    use crate::diagnostics::Outcome;
+    let error = match data["playabilityStatus"]["status"].as_str() {
+        Some("LOGIN_REQUIRED") => Some("native_extractor:login_required"),
+        Some("UNPLAYABLE") => Some("native_extractor:unplayable"),
+        Some("LIVE_STREAM_OFFLINE") => Some("native_extractor:offline"),
+        Some("OK") if needs_music_formats(data) => Some("native_extractor:missing_audio_formats"),
+        Some("OK") => None,
+        _ => Some("native_extractor:player_error"),
+    };
+    log.record(
+        stage,
+        if error.is_some() {
+            Outcome::Failed
+        } else {
+            Outcome::Ready
+        },
+        error,
+    );
+}
+
+#[cfg(feature = "native-extractor")]
 fn needs_public_alternative(response: &Value) -> bool {
     response["playabilityStatus"]["status"].as_str() == Some("LOGIN_REQUIRED")
         && response["playabilityStatus"]["reason"]
@@ -147,6 +196,25 @@ fn build_extraction_player_request(
     payload: &Value,
 ) -> reqwest::RequestBuilder {
     build_extraction_player_request_for(client, payload, PublicPlayerClient::Vision)
+}
+
+#[cfg(feature = "native-extractor")]
+pub fn player_signature_timestamp(source: &str) -> Option<u64> {
+    ["signatureTimestamp", "sts"]
+        .into_iter()
+        .find_map(|marker| {
+            source.match_indices(marker).find_map(|(index, _)| {
+                let tail = source[index + marker.len()..]
+                    .trim_start_matches(char::is_whitespace)
+                    .strip_prefix(':')?
+                    .trim_start_matches(char::is_whitespace);
+                let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+                if digits != 5 || tail.as_bytes().get(digits).is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+                tail[..digits].parse().ok()
+            })
+        })
 }
 
 fn parse_ytcfg(html: &str) -> Option<(Value, Option<u64>)> {
@@ -720,7 +788,7 @@ impl Api {
                 .to_owned()
         })?;
         ctx["client"]["hl"] = json!("ru");
-        ctx["client"]["timeZone"] = json!("Europe/Moscow");
+
         if epoch != self.session_epoch.load(Ordering::SeqCst) {
             return Err("Сессия изменилась. Повтори запрос.".into());
         }
@@ -735,11 +803,46 @@ impl Api {
     }
 
     pub async fn signature_timestamp(&self) -> Result<Option<u64>, String> {
+        let epoch = self.session_generation();
         let _ = self.context().await?;
         let cached = self.context.lock().await;
-        Ok(cached
+        let config = cached
             .as_ref()
-            .and_then(|config| config.signature_timestamp))
+            .filter(|c| c.epoch == epoch)
+            .ok_or("Сессия изменилась. Повтори запрос.")?;
+        if config.signature_timestamp.is_some() {
+            return Ok(config.signature_timestamp);
+        }
+        #[cfg(feature = "native-extractor")]
+        {
+            // Music can omit STS entirely. Obtain it before /player, even when
+            // that endpoint would otherwise return no formats to inspect.
+            let Some(hint) = config.player_script_hint.clone() else {
+                return Ok(None);
+            };
+            drop(cached);
+            let url = reqwest::Url::parse(&hint).map_err(|_| "Некорректный адрес JS-плеера")?;
+            let script =
+                tokio::time::timeout(Duration::from_secs(5), self.player_script(url)).await;
+            let timestamp = script
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|js| player_signature_timestamp(&js));
+            let mut cached = self.context.lock().await;
+            if epoch != self.session_generation() {
+                return Err("Сессия изменилась. Повтори запрос.".into());
+            }
+            if let Some(config) = cached
+                .as_mut()
+                .filter(|c| c.epoch == epoch && c.player_script_hint.as_ref() == Some(&hint))
+            {
+                if timestamp.is_some() {
+                    config.signature_timestamp = timestamp;
+                }
+                return Ok(config.signature_timestamp);
+            }
+        }
+        Ok(None)
     }
 
     pub async fn request(&self, route: &str, payload: Value) -> Result<Value, String> {
@@ -822,13 +925,10 @@ impl Api {
                 return Err("YouTube вернул другой трек".into());
             }
             let tracking = &response["playbackTracking"];
-            if ["videostatsPlaybackUrl", "videostatsWatchtimeUrl"]
-                .iter()
-                .all(|k| {
-                    tracking[*k]["baseUrl"]
-                        .as_str()
-                        .is_some_and(|v| !v.is_empty())
-                })
+            // Registration is useful on its own when the provider omits watchtime.
+            if tracking["videostatsPlaybackUrl"]["baseUrl"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty())
             {
                 return Ok((
                     response,
@@ -871,6 +971,14 @@ impl Api {
         })
     }
 
+    /// Re-read the Music page before retrying a request with stale player metadata.
+    pub async fn invalidate_playback_config(&self, epoch: u64) {
+        let mut config = self.context.lock().await;
+        if config.as_ref().is_some_and(|c| c.epoch == epoch) && self.session_generation() == epoch {
+            *config = None;
+        }
+    }
+
     /// Keep the fast anonymous path for public tracks. Only a provider rejection
     /// may retry through the connected Music session; credentials stay on its
     /// existing, bounded music.youtube.com transport and never reach media URLs.
@@ -880,7 +988,10 @@ impl Api {
         id: &str,
         timestamp: Option<u64>,
         epoch: u64,
+        retry: bool,
+        log: &crate::diagnostics::Diagnostics,
     ) -> Result<ExtractionPlayer, String> {
+        use crate::diagnostics::Stage;
         if epoch != self.session_generation() {
             return Err("Сессия изменилась. Повтори запрос.".into());
         }
@@ -888,24 +999,42 @@ impl Api {
         if epoch != self.session_generation() {
             return Err("Сессия изменилась. Повтори запрос.".into());
         }
-        if response["playabilityStatus"]["status"]
-            .as_str()
-            .is_some_and(|status| status != "OK")
-            && self.authenticated().await
-        {
-            let data = self
-                .request_for_session("player", player_request_payload(id, timestamp), epoch)
-                .await?;
-            if data["videoDetails"]["videoId"]
-                .as_str()
-                .is_some_and(|video| video != id)
-            {
-                return Err("YouTube вернул другой трек".into());
+        observe_player(log, Stage::PublicPlayer, &response);
+        // A public success stays anonymous. After rejection, always give the
+        // connected Music session a chance before a mobile metadata fallback.
+        if needs_music_formats(&response) && self.authenticated().await {
+            for mobile in [false, true] {
+                if mobile && (!retry || !retry_music_player(&response)) {
+                    break;
+                }
+                let data = self
+                    .request_client(
+                        "player",
+                        player_request_payload(id, timestamp),
+                        mobile,
+                        Some(epoch),
+                    )
+                    .await?;
+                if data["videoDetails"]["videoId"]
+                    .as_str()
+                    .is_some_and(|video| video != id)
+                {
+                    return Err("YouTube вернул другой трек".into());
+                }
+                observe_player(
+                    log,
+                    if mobile {
+                        Stage::MusicMobile
+                    } else {
+                        Stage::MusicWeb
+                    },
+                    &data,
+                );
+                response = ExtractionPlayer {
+                    data,
+                    user_agent: UA,
+                };
             }
-            response = ExtractionPlayer {
-                data,
-                user_agent: UA,
-            };
         }
         if epoch != self.session_generation() {
             return Err("Сессия изменилась. Повтори запрос.".into());
@@ -997,6 +1126,9 @@ impl Api {
             }
             .into());
         }
+        if response.status() != reqwest::StatusCode::NO_CONTENT {
+            return Err("YouTube не подтвердил отчёт".into());
+        }
         crate::network::bytes(response, 65536)
             .await
             .map_err(|_| "Некорректный ответ учёта прослушивания")?;
@@ -1050,6 +1182,17 @@ impl Api {
         let mut context = self.context().await?;
         if self.english() {
             context["client"]["hl"] = json!("en");
+        }
+        if mobile && route == "player" {
+            // Do not mix a desktop browser identity with the Music mobile client.
+            if let Some(client) = context["client"].as_object_mut() {
+                client.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "hl" | "gl" | "visitorData" | "utcOffsetMinutes" | "timeZone"
+                    )
+                });
+            }
         }
         if mobile {
             context["client"]["clientName"] = json!("ANDROID_MUSIC");
@@ -1116,6 +1259,21 @@ impl Api {
         Ok(data)
     }
 
+    /// First page only, never persisted or combined with local playback records.
+    pub async fn recent_music(&self, epoch: u64) -> Result<Feed, String> {
+        if self.session_generation() != epoch || !self.authenticated().await {
+            return Err("Для синхронизации войди в аккаунт.".into());
+        }
+        let data = self
+            .request_for_session("browse", json!({"browseId":"FEmusic_history"}), epoch)
+            .await?;
+        let feed = model::history_feed(&data)?;
+        if self.session_generation() != epoch || !feed.authenticated {
+            return Err("Сессия изменилась. Повтори запрос.".into());
+        }
+        Ok(feed)
+    }
+
     pub async fn browse(&self, endpoint: Value) -> Result<Feed, String> {
         let payload = endpoint.get("browseEndpoint").cloned().unwrap_or(endpoint);
         if payload.get("browseId").is_none() && payload.get("continuation").is_none() {
@@ -1126,8 +1284,65 @@ impl Api {
     }
 
     pub async fn search(&self, query: String) -> Result<Feed, String> {
-        let data = self.request("search", json!({"query":query})).await?;
-        Ok(model::feed(&data, self.authenticated().await))
+        use crate::sharing::{parse_link, Link};
+        let query = query.trim();
+        if query.is_empty() || query.len() > 512 {
+            return Err("Некорректный запрос".into());
+        }
+        let epoch = self.session_generation();
+        if let Some(link) = parse_link(query)? {
+            return match link {
+                Link::Collection(id) => self.browse(json!({"browseId":id})).await,
+                Link::Track(id) => {
+                    let data = self
+                        .request_for_session(
+                            "next",
+                            json!({"videoId":id,"enablePersistentPlaylistPanel":true}),
+                            epoch,
+                        )
+                        .await?;
+                    let item = model::queue(&data, &json!({"videoId":id}))
+                        .and_then(|q| q.items.into_iter().find(|i| i.id == id))
+                        .ok_or("Трек недоступен")?;
+                    Ok(Feed {
+                        collection: None,
+                        title: item.title.clone(),
+                        sections: vec![model::Section {
+                            title: "Трек".into(),
+                            subtitle: String::new(),
+                            items: vec![item],
+                        }],
+                        continuation: None,
+                        authenticated: self.authenticated().await,
+                    })
+                }
+            };
+        }
+        let all = self.request_for_session("search", json!({"query":query}), epoch);
+        let songs = self.request_for_session(
+            "search",
+            json!({"query":query,"params":"EgWKAQIIAWoMEA4QChADEAQQCRAF"}),
+            epoch,
+        );
+        let (all, songs) = tokio::join!(
+            all,
+            tokio::time::timeout(std::time::Duration::from_secs(5), songs)
+        );
+        let auth = self.authenticated().await;
+        if epoch != self.session_generation() {
+            return Err("Сессия изменилась".into());
+        }
+        match (all, songs) {
+            (Ok(data), extra) => {
+                let mut feed = model::search_feed(&data, auth);
+                if let Ok(Ok(songs)) = extra {
+                    model::extend_search(&mut feed, model::search_feed(&songs, auth));
+                }
+                Ok(feed)
+            }
+            (Err(_), Ok(Ok(data))) => Ok(model::search_feed(&data, auth)),
+            (Err(error), _) => Err(error),
+        }
     }
 
     pub async fn next(&self, endpoint: Value) -> Result<Queue, String> {
@@ -1235,6 +1450,38 @@ pub fn skip_payload(context: Value, endpoint: Value, signals: Value) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "native-extractor")]
+    fn music_fallback_does_not_retry_login_or_offline() {
+        for status in [
+            "LOGIN_REQUIRED",
+            "LIVE_STREAM_OFFLINE",
+            "AGE_CHECK_REQUIRED",
+        ] {
+            assert!(!retry_music_player(
+                &json!({"playabilityStatus":{"status":status}})
+            ));
+        }
+        for status in ["ERROR", "UNPLAYABLE", "OK"] {
+            assert!(retry_music_player(
+                &json!({"playabilityStatus":{"status":status}})
+            ));
+        }
+    }
+
+    #[cfg(feature = "native-extractor")]
+    #[test]
+    fn incomplete_public_player_needs_music_formats() {
+        let mut reply = json!({"playabilityStatus":{"status":"OK"}});
+        assert!(needs_music_formats(&reply));
+        reply["streamingData"] = json!({"adaptiveFormats":[{"mimeType":"video/mp4"}]});
+        assert!(needs_music_formats(&reply));
+        reply["streamingData"]["adaptiveFormats"][0]["mimeType"] = json!("audio/webm");
+        assert!(!needs_music_formats(&reply));
+        reply["playabilityStatus"]["status"] = json!("ERROR");
+        assert!(needs_music_formats(&reply));
+    }
 
     #[test]
     fn player_payload_uses_configured_sts_and_omits_unknown_value() {

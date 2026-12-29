@@ -27,7 +27,18 @@ fn private_pipe() -> bool {
 
 fn session(view: &WebView) -> Option<String> {
     let url = url::Url::parse(&view.url().ok()?).ok()?;
-    if !login_url_allowed(&url) || url.host_str() != Some("music.youtube.com") {
+    if !login_url_allowed(&url)
+        || !matches!(
+            url.host_str(),
+            Some(
+                "music.youtube.com"
+                    | "www.youtube.com"
+                    | "youtube.com"
+                    | "accounts.youtube.com"
+                    | "accounts.google.com"
+            )
+        )
+    {
         return None;
     }
     // WKWebView's URL filter omits parent-domain cookies.
@@ -58,7 +69,7 @@ fn session(view: &WebView) -> Option<String> {
     if !jar.lines().any(|row| {
         matches!(
             row.split('\t').nth(5),
-            Some("SAPISID" | "__Secure-3PAPISID")
+            Some("SAPISID" | "__Secure-3PAPISID" | "__Secure-1PAPISID")
         ) && !row.ends_with('\t')
     }) {
         return None;

@@ -32,23 +32,7 @@ pub fn player_script_url(raw: &str) -> Result<Url, &'static str> {
 }
 
 #[cfg(feature = "native-extractor")]
-pub fn player_signature_timestamp(source: &str) -> Option<u64> {
-    ["signatureTimestamp", "sts"]
-        .into_iter()
-        .find_map(|marker| {
-            source.match_indices(marker).find_map(|(index, _)| {
-                let tail = source[index + marker.len()..]
-                    .trim_start_matches(char::is_whitespace)
-                    .strip_prefix(':')?
-                    .trim_start_matches(char::is_whitespace);
-                let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
-                if digits != 5 || tail.as_bytes().get(digits).is_some_and(u8::is_ascii_digit) {
-                    return None;
-                }
-                tail[..digits].parse().ok()
-            })
-        })
-}
+pub use crate::api::player_signature_timestamp;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Challenge {
@@ -246,11 +230,11 @@ pub fn audio_formats(player: &Value) -> Result<Vec<AudioFormat>, &'static str> {
             },
         );
     }
-    if player["playabilityStatus"]["status"]
-        .as_str()
-        .is_some_and(|status| status != "OK")
-    {
-        return Err("YouTube не разрешил воспроизведение этого трека");
+    match status {
+        Some("OK") | None => (),
+        Some("LIVE_STREAM_OFFLINE") => return Err("Трансляция сейчас не идёт"),
+        Some("UNPLAYABLE") => return Err("YouTube не вернул поток для этой записи"),
+        Some(_) => return Err("Ошибка ответа плеера YouTube"),
     }
     let formats = player["streamingData"]["adaptiveFormats"]
         .as_array()
@@ -354,7 +338,7 @@ mod tests {
             json!({"playabilityStatus":{"status":"UNPLAYABLE","reason":"secret-fixture-only"}});
         assert_eq!(
             audio_formats(&unavailable),
-            Err("YouTube не разрешил воспроизведение этого трека")
+            Err("YouTube не вернул поток для этой записи")
         );
         assert!(!audio_formats(&bot).unwrap_err().contains("secret-fixture"));
         assert!(!audio_formats(&unavailable)

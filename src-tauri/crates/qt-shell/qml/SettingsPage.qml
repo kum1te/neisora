@@ -18,8 +18,8 @@ ScrollView {
         let last=null
         for(let event of diagnosticEvents)if(event.outcome==="failed")last=event
         if(!last)return Theme.t("Сбоев воспроизведения в журнале этой сессии нет.")
-        const stages={resolve:Theme.t("получение аудиопотока"),open_audio:Theme.t("открытие аудио"),playback:Theme.t("воспроизведение"),recovery:Theme.t("восстановление потока"),control:Theme.t("управление плеером")}
-        const codes={timeout:Theme.t("истекло время ожидания"),access_denied:Theme.t("сервис отказал в доступе"),unavailable:Theme.t("аудио недоступно"),component:Theme.t("проблема компонента"),unknown:Theme.t("причина не определена")}
+        const stages={search:Theme.t("Поиск музыки"),browse:Theme.t("Загрузка музыки"),login:Theme.t("Аккаунт"),listening:Theme.t("Учёт прослушиваний"),queue:Theme.t("Очередь"),resolve:Theme.t("получение аудиопотока"),open_audio:Theme.t("открытие аудио"),playback:Theme.t("воспроизведение"),recovery:Theme.t("восстановление потока"),control:Theme.t("управление плеером")}
+        const codes={network:Theme.t("Ошибка сети"),rate_limit:Theme.t("YouTube временно ограничил запросы."),timeout:Theme.t("истекло время ожидания"),access_denied:Theme.t("сервис отказал в доступе"),unavailable:Theme.t("аудио недоступно"),component:Theme.t("проблема компонента"),unknown:Theme.t("причина не определена")}
         return Theme.t("Последний сбой: ")+(stages[last.stage] || Theme.t("работа плеера"))+" — "+(codes[last.code] || Theme.t("причина не определена"))+"."
     }
     property var listening: vm.listening || ({enabled:false,state:"waiting"})
@@ -74,7 +74,22 @@ ScrollView {
                     onToggled:{backend.command("listening-sync",{enabled:checked});checked=Qt.binding(function(){return page.listening.enabled})}
                 }
             }
-            T {Layout.fillWidth:true;Layout.topMargin:-6;visible:!!Theme.t(page.vm.listeningError) || page.listening.enabled;text:Theme.t(page.vm.listeningError) || (!page.vm.authenticated ? Theme.t("Для синхронизации войди в аккаунт.") : page.listening.state==="sent" ? Theme.t("Данные прослушивания отправлены в YouTube.") : page.listening.state==="unavailable" ? Theme.t("YouTube не предоставил данные для учёта этого трека.") : page.listening.state==="login" ? Theme.t("YouTube запрашивает повторный вход.") : page.listening.state==="limited" ? Theme.t("YouTube временно ограничил запросы.") : page.listening.state==="rejected" ? Theme.t("YouTube отклонил отчёт о прослушивании.") : page.listening.state==="failed" ? Theme.t("Не удалось передать данные. Проверь подключение.") : Theme.t("Ожидаем воспроизведения трека YouTube Music."));font.pixelSize:12;color:Theme.t(page.vm.listeningError) ? "#ffaaaa" : Theme.accent;wrapMode:Text.WordWrap;elide:Text.ElideNone;cssLineHeight:1.8}
+            T {Layout.fillWidth:true;Layout.topMargin:-6;visible:!!Theme.t(page.vm.listeningError) || page.listening.enabled;text:Theme.t(page.vm.listeningError) || (!page.vm.authenticated ? Theme.t("Для синхронизации войди в аккаунт.") : page.listening.state==="unconfirmed" ? Theme.t("YouTube не подтвердил отчёт") : page.listening.state==="registered" ? Theme.t("YouTube принял старт без интервалов прослушивания.") : page.listening.state==="sent" ? Theme.t("Данные прослушивания отправлены в YouTube.") : page.listening.state==="unavailable" ? Theme.t("YouTube не предоставил данные для учёта этого трека.") : page.listening.state==="login" ? Theme.t("YouTube запрашивает повторный вход.") : page.listening.state==="limited" ? Theme.t("YouTube временно ограничил запросы.") : page.listening.state==="rejected" ? Theme.t("YouTube отклонил отчёт о прослушивании.") : page.listening.state==="failed" ? Theme.t("Не удалось передать данные. Проверь подключение.") : Theme.t("Ожидаем воспроизведения трека YouTube Music."));font.pixelSize:12;color:Theme.t(page.vm.listeningError) ? "#ffaaaa" : Theme.accent;wrapMode:Text.WordWrap;elide:Text.ElideNone;cssLineHeight:1.8}
+            UiBusyButton {
+                objectName:"checkListening"
+                visible:!!page.vm.authenticated
+                enabled:!busy && !!page.app.current.id && page.app.current.source!=="local" && !!page.vm.playbackGeneration
+                busy:!!page.vm.historyChecking
+                text:Theme.t("Проверить историю YouTube Music")
+                icon.source:"qrc:/icons/refresh.svg"
+                onClicked:backend.command("check-listening",{generation:page.vm.playbackGeneration})
+            }
+            T {
+                Layout.fillWidth:true
+                visible:!!page.vm.authenticated
+                text:page.vm.historyCheck ? Theme.t(page.vm.historyCheck)+(page.vm.historyCount ? " "+Theme.t("Проверено записей")+" — "+page.vm.historyCount : "") : Theme.t("Проверь историю до и после смены трека. YouTube может обновить её с задержкой.")
+                font.pixelSize:12;color:Theme.muted;wrapMode:Text.WordWrap;elide:Text.ElideNone;cssLineHeight:1.55
+            }
         }
         Section {
             id:discordPane
@@ -206,10 +221,61 @@ ScrollView {
             AppearancePane {id:appearance;compact:page.app.compact;mobile:page.app.mobile;routeActive:page.routeActive}
         }
         Section {
+            objectName:"bansSection"
+            heading:Theme.t("Банлист")
+            description:Theme.t("Пропускать треки и их версии у того же исполнителя. Добавляй через меню трека или здесь.")
+            glyph:"list-plus"
+            RowLayout {
+                Layout.fillWidth:true
+                T {Layout.fillWidth:true;text:Theme.t("Пропускать треки")}
+                UiSwitch {
+                    objectName:"banToggle"
+                    text:Theme.t("Пропускать треки")
+                    checked:!!page.vm.bans?.enabled
+                    onToggled:{
+                        backend.command("enable-bans",{enabled:checked})
+                        checked=Qt.binding(function(){return !!page.vm.bans?.enabled})
+                    }
+                }
+            }
+            UiButton {
+                text:Theme.t("Добавить текущий трек")
+                enabled:!!page.vm.current?.id && !page.vm.bans?.entries.some(e=>e.id===page.vm.current.id)
+                onClicked:backend.command("ban-track",{key:"current",generation:page.vm.playbackGeneration})
+            }
+            Flow {
+                Layout.fillWidth:true;spacing:8
+                Repeater {
+                    model:page.vm.current?.artists || []
+                    UiButton {
+                        required property string modelData
+                        width:Math.min(implicitWidth,parent.width)
+                        text:Theme.t("Пропускать артиста")+" · "+modelData
+                        onClicked:backend.command("ban-artist",{key:"current",generation:page.vm.playbackGeneration,artist:modelData})
+                    }
+                }
+            }
+            ListView {
+                Layout.fillWidth:true
+                Layout.preferredHeight:Math.min(count*44,220)
+                model:page.vm.bans?.entries || []
+                clip:true
+                ScrollBar.vertical:UiScrollBar {}
+                delegate:RowLayout {
+                    required property var modelData
+                    height:44;width:ListView.view.width
+                    T {Layout.fillWidth:true;Layout.minimumWidth:0;text:modelData.id.startsWith("artist:") ? Theme.t("Артист")+" · "+modelData.title : modelData.title+" · "+modelData.artist;elide:Text.ElideRight}
+                    IconButton {glyph:"trash";text:Theme.t("Убрать из банлиста");onClicked:backend.command("unban-track",{id:modelData.id})}
+                }
+            }
+        }
+        Section {
             objectName:"diagnosticsSection";heading: Theme.t("Диагностика");glyph:"activity"; description: Theme.t("Поможет разобраться, почему музыка не запускается или прерывается.")
             T {Layout.fillWidth:true;visible:!!page.vm.diagnostics;text:page.diagnosticSummary;font.pixelSize:12;wrapMode:Text.WordWrap;elide:Text.ElideNone;cssLineHeight:1.8}
-            T { Layout.fillWidth:true; text:Theme.t("Только состояние приложения и до 32 последних событий плеера. Без названий треков, истории, cookies, адресов потоков и путей к файлам. Ничего не отправляется автоматически."); font.pixelSize:12;wrapMode:Text.WordWrap;elide:Text.ElideNone;cssLineHeight:1.8;color:Theme.muted }
-            RowLayout {
+            T { Layout.fillWidth:true; text:Theme.t("Состояние приложения и до 256 последних событий. Без названий треков, истории, cookies, адресов потоков и путей к файлам. Ничего не отправляется автоматически."); font.pixelSize:12;wrapMode:Text.WordWrap;elide:Text.ElideNone;cssLineHeight:1.8;color:Theme.muted }
+            Flow {
+                Layout.fillWidth:true;spacing:6
+                UiButton {text:Theme.t("Сохранить JSON в Загрузки");enabled:!!page.vm.diagnostics;onClicked:backend.command("export-diagnostics")}
                 UiButton { text:page.vm.diagnosticsCopied ? Theme.t("Скопировано") : Theme.t("Скопировать отчёт");icon.source:"qrc:/icons/copy.svg";icon.width:16;icon.height:16; enabled:!!page.vm.diagnostics; onClicked:backend.command("copy-diagnostics") }
                 IconButton { glyph:"refresh"; text:Theme.t("Обновить отчёт"); onClicked:backend.command("diagnostics") }
                 IconButton { glyph:"trash"; text:Theme.t("Очистить журнал");enabled:page.diagnosticEvents.length>0; onClicked:backend.command("clear-diagnostics") }

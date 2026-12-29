@@ -140,8 +140,12 @@ fn image(node: &Value) -> String {
         .and_then(Value::as_array)
         .and_then(|list| {
             list.iter()
-                .find(|v| v["width"].as_u64().unwrap_or(0) >= 320)
-                .or_else(|| list.last())
+                .filter(|v| v["url"].as_str().is_some_and(|s| !s.is_empty()))
+                .max_by_key(|v| {
+                    let w = v["width"].as_u64().unwrap_or(0);
+                    let h = v["height"].as_u64().unwrap_or(0);
+                    (w > 0 && w == h, w)
+                })
         })
         .and_then(|v| v["url"].as_str())
         .unwrap_or_default()
@@ -156,7 +160,39 @@ pub fn watch_payload(endpoint: &Value) -> Option<Value> {
 }
 
 pub fn parse_item(node: &Value) -> Option<Item> {
-    let (r, kind) = if let Some(r) = node.get("musicTwoRowItemRenderer") {
+    if let Some(button) = node
+        .get("musicNavigationButtonRenderer")
+        .or_else(|| node.get("chipCloudChipRenderer"))
+    {
+        let title = text(button.get("buttonText").unwrap_or(&button["text"]));
+        let target = find(button, "browseEndpoint")?;
+        let id = target["browseId"].as_str()?;
+        if title.trim().is_empty()
+            || title.len() > 512
+            || id.is_empty()
+            || id.len() > 256
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return None;
+        }
+        let mut endpoint = json!({"browseId":id});
+        if let Some(params) = target["params"].as_str() {
+            if params.len() > 8192 || params.chars().any(char::is_control) {
+                return None;
+            }
+            endpoint["params"] = json!(params);
+        }
+        let mut item = parse_item(
+            &json!({"musicTwoRowItemRenderer":{"title":title,"navigationEndpoint":{"browseEndpoint":endpoint}}}),
+        )?;
+        item.kind = "navigation".into();
+        return Some(item);
+    }
+    let (r, kind) = if let Some(r) = node.get("musicMultiRowListItemRenderer") {
+        (r, "song")
+    } else if let Some(r) = node.get("musicTwoRowItemRenderer") {
         (r, "card")
     } else if let Some(r) = node.get("musicResponsiveListItemRenderer") {
         (r, "song")
@@ -194,6 +230,10 @@ pub fn parse_item(node: &Value) -> Option<Item> {
         .cloned();
     let endpoint = r
         .get("navigationEndpoint")
+        .or_else(|| {
+            r.get("onTap")
+                .filter(|v| v.get("browseEndpoint").is_some() || v.get("watchEndpoint").is_some())
+        })
         .cloned()
         .or_else(|| find(&r["title"], "navigationEndpoint").cloned())
         .or_else(|| {
@@ -291,6 +331,36 @@ pub fn parse_item(node: &Value) -> Option<Item> {
 }
 
 fn collect_sections(node: &Value, sections: &mut Vec<Section>) {
+    if let Some(list) = node.get("sectionListRenderer") {
+        if let Some(chips) = find(&list["header"], "chips").and_then(Value::as_array) {
+            let items: Vec<_> = chips
+                .iter()
+                .filter_map(parse_item)
+                .filter(|i| i.kind == "navigation")
+                .collect();
+            if !items.is_empty() {
+                sections.push(Section {
+                    title: String::new(),
+                    subtitle: String::new(),
+                    items,
+                });
+            }
+        }
+        if let Some(rows) = list["contents"].as_array() {
+            for row in rows {
+                if let Some(item) = parse_item(row) {
+                    sections.push(Section {
+                        title: String::new(),
+                        subtitle: String::new(),
+                        items: vec![item],
+                    });
+                } else {
+                    collect_sections(row, sections);
+                }
+            }
+        }
+        return;
+    }
     if let Some(card) = node.get("musicCardShelfRenderer") {
         let mut items: Vec<Item> = parse_item(node).into_iter().collect();
         if let Some(contents) = card["contents"].as_array() {
@@ -307,6 +377,8 @@ fn collect_sections(node: &Value, sections: &mut Vec<Section>) {
     }
     for key in [
         "musicCarouselShelfRenderer",
+        "musicImmersiveCarouselShelfRenderer",
+        "musicNavigationButtonShelfRenderer",
         "musicShelfRenderer",
         "musicPlaylistShelfRenderer",
         "musicShelfContinuation",
@@ -317,11 +389,13 @@ fn collect_sections(node: &Value, sections: &mut Vec<Section>) {
         if let Some(shelf) = node.get(key) {
             let header = shelf
                 .pointer("/header/musicCarouselShelfBasicHeaderRenderer")
+                .or_else(|| shelf.pointer("/header/gridHeaderRenderer"))
                 .unwrap_or(shelf);
             let title = text(&header["title"]);
             let items = shelf
                 .get("contents")
                 .or_else(|| shelf.get("items"))
+                .or_else(|| shelf.get("buttons"))
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(parse_item).collect::<Vec<_>>())
                 .unwrap_or_default();
@@ -370,6 +444,63 @@ pub fn continuation(node: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub fn history_feed(data: &Value) -> Result<Feed, String> {
+    let mut result = feed(data, true);
+    for section in &mut result.sections {
+        section.items.retain_mut(|item| {
+            let valid = |id: &str| {
+                id.len() == 11
+                    && id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            };
+            for endpoint in item.play.iter().chain(std::iter::once(&item.endpoint)) {
+                if let Some(id) = endpoint
+                    .pointer("/watchEndpoint/videoId")
+                    .and_then(Value::as_str)
+                    .filter(|s| valid(s))
+                {
+                    item.id = id.to_owned();
+                    item.endpoint = endpoint.clone();
+                    item.kind = "song".into();
+                    return true;
+                }
+            }
+            item.kind == "song" && valid(&item.id)
+        });
+    }
+    result.sections.retain(|s| !s.items.is_empty());
+    if result.sections.is_empty() {
+        if find(data, "musicNotifierShelfRenderer").is_some() {
+            return Err(
+                "YouTube Music показал уведомление вместо истории. Проверь настройки истории."
+                    .into(),
+            );
+        }
+        if !["sectionListRenderer", "musicShelfRenderer"]
+            .iter()
+            .any(|k| {
+                find(data, k)
+                    .and_then(|v| v["contents"].as_array())
+                    .is_some_and(Vec::is_empty)
+            })
+        {
+            return Err("Не удалось распознать формат истории YouTube Music.".into());
+        }
+    }
+    Ok(result)
+}
+#[test]
+fn history_distinguishes_empty_hidden_and_unknown() {
+    assert!(
+        history_feed(&json!({"sectionListRenderer":{"contents":[]}}))
+            .unwrap()
+            .sections
+            .is_empty()
+    );
+    assert!(history_feed(&json!({"musicNotifierShelfRenderer":{}})).is_err());
+    assert!(history_feed(&json!({"unknown":true})).is_err());
+}
 pub fn feed(data: &Value, authenticated: bool) -> Feed {
     let collection = crate::library::collection(data);
     let mut sections = Vec::new();
@@ -391,6 +522,12 @@ pub fn feed(data: &Value, authenticated: bool) -> Feed {
     let next = section_list
         .and_then(|s| s.get("continuations"))
         .and_then(continuation)
+        .or_else(|| {
+            section_list?["contents"]
+                .as_array()?
+                .iter()
+                .find_map(|row| row.get("continuationItemRenderer").and_then(continuation))
+        })
         .or_else(|| {
             data.get("continuationContents").and_then(|c| {
                 [
@@ -541,6 +678,23 @@ mod tests {
     }
 
     #[test]
+    fn explore_keeps_filters_moods_and_server_page_order() {
+        let data = json!({"contents":{"sectionListRenderer":{
+          "header":{"chipCloudRenderer":{"chips":[{"chipCloudChipRenderer":{"text":"Party","navigationEndpoint":{"browseEndpoint":{"browseId":"FEmusic_home","params":"dynamic"}}}}]}},
+          "contents":[
+          {"gridRenderer":{"items":[{"musicNavigationButtonRenderer":{"buttonText":"Charts","clickCommand":{"browseEndpoint":{"browseId":"FEmusic_charts"}}}}]}},
+          {"musicCarouselShelfRenderer":{"contents":[{"musicMultiRowListItemRenderer":{"title":"First","onTap":{"watchEndpoint":{"videoId":"abcdefghijk"}},"thumbnail":{"thumbnails":[{"width":600,"height":600,"url":"square"},{"width":1200,"height":800,"url":"wide"}]}}}]}},
+          {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"next"}}}}]}}});
+        let f = feed(&data, true);
+        assert_eq!(
+            f.sections[0].items[0].endpoint["browseEndpoint"]["params"],
+            "dynamic"
+        );
+        assert_eq!(f.sections[1].items[0].kind, "navigation");
+        assert_eq!(f.sections[2].items[0].image, "square");
+        assert_eq!(f.continuation.unwrap()["continuation"], "next");
+    }
+    #[test]
     fn home_continuation_is_not_shelf_continuation() {
         let data = json!({"contents":{"sectionListRenderer":{"contents":[{"musicShelfRenderer":{"contents":[],"continuations":[{"nextContinuationData":{"continuation":"shelf"}}]}}],"continuations":[{"nextContinuationData":{"continuation":"home"}}]}}});
         assert_eq!(
@@ -612,4 +766,121 @@ mod tests {
         let f = feed(&data, false);
         assert_eq!(f.sections[0].items[0].id, "abc12345678");
     }
+}
+
+/// Stay on the catalog tab. Library and upload tabs have independent rankings.
+pub fn search_feed(data: &Value, authenticated: bool) -> Feed {
+    let tab = data
+        .pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content")
+        .unwrap_or(data);
+    let mut sections = Vec::new();
+    if let Some(rows) = tab
+        .pointer("/sectionListRenderer/contents")
+        .and_then(Value::as_array)
+    {
+        // WEB_REMIX can return a ranked stream of one itemSectionRenderer
+        // per hit instead of musicShelfRenderer groups. Preserve interleaving.
+        let mut flat = false;
+        for row in rows {
+            if let Some(items) = row
+                .pointer("/itemSectionRenderer/contents")
+                .and_then(Value::as_array)
+            {
+                for child in items {
+                    if let Some(item) = parse_item(child) {
+                        if !flat {
+                            sections.push(Section {
+                                title: "Результаты".into(),
+                                subtitle: String::new(),
+                                items: vec![],
+                            });
+                            flat = true;
+                        }
+                        sections.last_mut().unwrap().items.push(item);
+                    } else {
+                        flat = false;
+                        collect_sections(child, &mut sections);
+                    }
+                }
+            } else {
+                flat = false;
+                collect_sections(row, &mut sections);
+            }
+        }
+    } else {
+        collect_sections(tab, &mut sections);
+    }
+    // Search tokens must never be passed to browse.
+    Feed {
+        sections,
+        collection: None,
+        continuation: None,
+        title: String::new(),
+        authenticated: authenticated
+            && data
+                .pointer("/responseContext/mainAppWebResponseContext/loggedOut")
+                .and_then(Value::as_bool)
+                != Some(true),
+    }
+}
+
+pub fn extend_search(feed: &mut Feed, songs: Feed) {
+    let mut seen: std::collections::HashSet<_> = feed
+        .sections
+        .iter()
+        .flat_map(|s| s.items.iter())
+        .map(|i| i.id.clone())
+        .collect();
+    let items: Vec<_> = songs
+        .sections
+        .into_iter()
+        .flat_map(|s| s.items)
+        .filter(|i| i.kind == "song" && i.id.len() == 11 && seen.insert(i.id.clone()))
+        .take(40)
+        .collect();
+    if !items.is_empty() {
+        feed.sections.push(Section {
+            title: "Ещё треки".into(),
+            subtitle: String::new(),
+            items,
+        });
+    }
+}
+
+#[test]
+fn catalog_search_preserves_top_hit_and_adds_unique_songs() {
+    let card = |id: &str| json!({"musicCardShelfRenderer":{"title":{"runs":[{"text":"Track","navigationEndpoint":{"watchEndpoint":{"videoId":id}}}]}}});
+    let tab = |id: &str| json!({"tabRenderer":{"content":card(id)}});
+    let data = json!({"contents":{"tabbedSearchResultsRenderer":{"tabs":[tab("aaaaaaaaaaa"),tab("bbbbbbbbbbb")]}}});
+    let mut result = search_feed(&data, false);
+    extend_search(
+        &mut result,
+        search_feed(&json!([card("aaaaaaaaaaa"), card("ccccccccccc")]), false),
+    );
+    assert_eq!(result.sections.len(), 2);
+    assert_eq!(result.sections[0].items[0].id, "aaaaaaaaaaa");
+    assert_eq!(result.sections[1].items[0].id, "ccccccccccc");
+}
+
+#[test]
+fn flat_music_search_keeps_server_order_and_browse_targets() {
+    let row = |endpoint: Value| {
+        json!({"itemSectionRenderer":{"contents":[{"musicResponsiveListItemRenderer":{
+            "flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Result"}]}}}],
+            "navigationEndpoint":endpoint
+        }}]}})
+    };
+    let data = json!({"sectionListRenderer":{"contents":[
+        row(json!({"watchEndpoint":{"videoId":"aaaaaaaaaaa"}})),
+        row(json!({"browseEndpoint":{"browseId":"VLPLtest","browseEndpointContextSupportedConfigs":{"browseEndpointContextMusicConfig":{"pageType":"MUSIC_PAGE_TYPE_PLAYLIST"}}}})),
+        row(json!({"watchEndpoint":{"videoId":"bbbbbbbbbbb"}}))
+    ]}});
+    let feed = search_feed(&data, false);
+    assert_eq!(feed.sections.len(), 1);
+    let results = &feed.sections[0].items;
+    assert_eq!(
+        results.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        ["aaaaaaaaaaa", "VLPLtest", "bbbbbbbbbbb"]
+    );
+    assert_eq!(results[1].kind, "playlist");
 }

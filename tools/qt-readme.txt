@@ -1,4 +1,4 @@
-neisora 2.0.2
+neisora 2.0.3
 Close the old player before upgrading. Keep your existing profile.
 Закройте старый плеер перед обновлением. Сохраните прежний профиль.
 

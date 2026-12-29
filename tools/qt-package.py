@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 root = Path.cwd()
 shell = root / 'src-tauri/crates/qt-shell'
@@ -17,7 +18,7 @@ win = system == 'Windows'
 mac = system == 'Darwin'
 suffix = '.exe' if win else ''
 qt = Path(os.environ['QT_ROOT_DIR'])
-tag = 'neisora-2.0.2'
+tag = 'neisora-2.0.3'
 out = root / 'distribution'
 bundle = out / tag
 app = bundle / 'neisora.app'
@@ -40,6 +41,10 @@ def windows():
         shutil.copy2(Path(os.environ['MPV_LIB_DIR']) / name, binary)
     run(qt / 'bin/windeployqt.exe', '--release', '--qmldir', qml,
         '--no-translations', '--no-compiler-runtime', program)
+    (binary / 'qt.conf').write_text('[Paths]\nPrefix=.\nPlugins=.\nQmlImports=qml\n', encoding='ascii')
+    for required in ('platforms/qwindows.dll', 'Qt6Core.dll', 'Qt6Gui.dll', 'neisora-login.exe'):
+        if not (binary / required).is_file():
+            raise RuntimeError(f'Missing Windows runtime component: {required}')
     vswhere = Path(os.environ['ProgramFiles(x86)']) / 'Microsoft Visual Studio/Installer/vswhere.exe'
     vs = Path(output(vswhere, '-latest', '-products', '*', '-property', 'installationPath'))
     crt = sorted(vs.glob('VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT'))[-1]
@@ -66,7 +71,7 @@ def macos():
         plistlib.dump(dict(CFBundleName='neisora', CFBundleDisplayName='neisora',
             CFBundleIconFile='neisora.icns', CFBundleExecutable=program.name, CFBundleIdentifier='local.kumite.vesper',
             CFBundlePackageType='APPL', CFBundleVersion=os.environ['GITHUB_RUN_NUMBER'],
-            CFBundleShortVersionString='2.0.2', NSHighResolutionCapable=True), f)
+            CFBundleShortVersionString="2.0.3", NSHighResolutionCapable=True), f)
     # QtQuick can pull in QtSql. neisora uses bundled SQLite via Rust and
     # does not need the commercial Mimer, ODBC or PostgreSQL client drivers.
     drivers = qt / 'plugins/sqldrivers'
@@ -188,6 +193,12 @@ exec "$base/neisora-qt" "$@"
 def check_windows_exe(path):
     if path.name != 'neisora.exe' or (path.parent / 'neisora-qt.exe').exists():
         raise RuntimeError('Unexpected Windows launcher name')
+    run('powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+        '$v = (Get-Item -LiteralPath $env:NEISORA_EXE).VersionInfo; '
+        'if ($v.OriginalFilename -cne "neisora.exe" -or $v.ProductName -cne "neisora" '
+        '-or "$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart)" -ne $env:NEISORA_VERSION) '
+        '{ throw "Unexpected neisora Windows version resources: $v" }',
+        env=dict(os.environ, NEISORA_EXE=str(path), NEISORA_VERSION=tag.removeprefix('neisora-')))
     # Read the actual PE resources. ExtractAssociatedIcon can return a generic icon.
     import ctypes
     user = ctypes.WinDLL('user32')
@@ -238,7 +249,7 @@ def mac_disk(name):
             run('hdiutil', 'detach', mount)
 
 
-def check(executable=None):
+def check(executable=None, *, foreign_qt=False):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(('QT_', 'QML', 'DYLD_', 'LD_LIBRARY_PATH'))}
     env['PATH'] = os.pathsep.join(p for p in env['PATH'].split(os.pathsep)
@@ -251,6 +262,8 @@ def check(executable=None):
         env['APPIMAGE_EXTRACT_AND_RUN'] = '1'
     with tempfile.TemporaryDirectory() as tmp:
         env.update(HOME=tmp, XDG_CONFIG_HOME=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp)
+        if foreign_qt:
+            env.update(QT_QPA_PLATFORM='invalid', QT_PLUGIN_PATH=tmp, QT_QPA_PLATFORM_PLUGIN_PATH=tmp)
         run(exe, '--version', cwd=tmp, env=env, timeout=30)
         run(exe, '--check-package', cwd=tmp, env=env, timeout=30)
 
@@ -284,7 +297,16 @@ def main():
         mac_disk(name)
     elif win:
         check_windows_exe(program)
-        shutil.make_archive(name + '-portable', 'zip', out, tag)
+        archive = shutil.make_archive(name + '-portable', 'zip', out, tag)
+        # Match a clean extraction by a user, including Unicode and a different cwd.
+        with tempfile.TemporaryDirectory() as tmp:
+            extracted = Path(tmp) / 'Музыка и плейлисты'
+            with zipfile.ZipFile(archive) as packed:
+                packed.extractall(extracted)
+            print('Checking standalone Unicode extraction', flush=True)
+            check(extracted / tag / program.name)
+            print('Checking isolation from external Qt environment', flush=True)
+            check(extracted / tag / program.name, foreign_qt=True)
         windows_installer(name)
     else:
         run('tar', '-czf', root / (name + '-portable.tar.gz'), '-C', out, tag)

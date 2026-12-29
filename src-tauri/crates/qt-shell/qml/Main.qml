@@ -118,7 +118,6 @@ ApplicationWindow {
     property int contentRightMargin:frosted ? shellInset+(compact ? 12 : mobile ? 16 : small ? 22 : 28)+1+(contentScrolls ? 6 : 0) : (reserveQueue ? queueWidth+contentMargin : contentMargin)+(contentScrolls ? 6 : 0)
     property int contentMargin: frosted ? (mobile ? 8 : 12)+(compact ? 12 : mobile ? 16 : small ? 22 : 28)+1 : compact ? 14 : mobile ? 18 : width>=1600 ? 55 : width>1150 ? 42 : width>1000 ? 28 : 24
     property int cardGap: frosted ? (mobile ? 12 : 16) : mobile ? 12 : width>=1600 ? 20 : width>1150 ? 16 : 14
-    property bool twoColumns: width>=1250 && !queueOpen
     property int cardColumns:mobile ? 2 : frosted ? (width>=1600 ? (queueOpen ? 5 : 6) : small || queueOpen ? 3 : 4) : reserveQueue && width<=1150 ? 2 : width>=1600 ? 6 : width>1150 ? 5 : 4
     function cardWidth(available){return mobile ? (frosted ? 125 : 130) : (available-(cardColumns-1)*cardGap)/cardColumns}
     property int queueWidth:width>760 ? (frosted ? 314 : 330) : Math.min(frosted ? 340 : 360,width-sidebarWidth-shellInset*2)
@@ -126,6 +125,7 @@ ApplicationWindow {
     property var featured: {
         let first={},fallback={}
         for(let section of sections)for(let item of section.items) {
+            if(item.kind==="navigation")continue
             if(!first.title)first=item
             if(/супермикс|supermix/i.test(item.title))return item
             if(!fallback.title && (item.kind==="playlist" || item.kind==="album"))fallback=item
@@ -333,7 +333,7 @@ ApplicationWindow {
                 id:search;objectName:"musicSearch";Accessible.name:Theme.t("Поиск музыки")
                 Layout.fillWidth:window.small;Layout.maximumWidth:window.small ? 420 : window.frosted ? 380 : 360
                 Layout.preferredWidth:window.frosted ? 380 : 360;Layout.minimumWidth:0;Layout.preferredHeight:window.frosted ? (window.mobile ? 34 : 38) : window.mobile ? 35 : 37
-                T {objectName:"searchPlaceholder";x:search.leftPadding;y:(search.height-height)/2;width:Math.max(0,search.width-search.leftPadding-search.rightPadding);text:width<195 ? Theme.t("Поиск музыки") : Theme.t("Треки, исполнители, альбомы");font:search.font;color:search.placeholderTextColor;visible:!search.text.length && !search.preeditText.length;clip:true;elide:Text.ElideRight}
+                T {objectName:"searchPlaceholder";x:search.leftPadding;y:(search.height-height)/2;width:Math.max(0,search.width-search.leftPadding-search.rightPadding);text:width<195 ? Theme.t("Поиск музыки") : Theme.t("Поиск или ссылка YouTube");font:search.font;color:search.placeholderTextColor;visible:!search.text.length && !search.preeditText.length;clip:true;elide:Text.ElideRight}
                 font.family:Theme.fontFamily;font.pixelSize:window.compact ? 11 : 12
                 color:Theme.text;placeholderTextColor:window.frosted ? Theme.muted : "#656672"
                 leftPadding:window.compact ? 33 : 41;rightPadding:searchClear.visible ? 36 : window.mobile ? (window.compact ? 10 : 13) : 44;selectByMouse:true;selectionColor:Theme.accent

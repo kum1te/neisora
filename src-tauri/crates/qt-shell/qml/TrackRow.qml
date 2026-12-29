@@ -10,6 +10,7 @@ ItemDelegate {
     required property var app
     required property var entry
     property bool queued:false
+    readonly property bool browseResult:!queued && app.page==="search" && !entry.opensPlayback && !!entry.key
     readonly property bool isLocal:entry.source==="local"
     property bool playing:queued ? !!entry.selected : !!app.current.id && app.current.id===entry.id
     property var queueController:null
@@ -69,9 +70,18 @@ ItemDelegate {
         }
         Rectangle {visible:row.queued && !!row.entry.selected;Layout.preferredWidth:5;Layout.preferredHeight:5;radius:2.5;color:Theme.accent}
         T {visible:!row.queued;Layout.rightMargin:app.compact ? 0 : 15;text:row.entry.duration || "";font.pixelSize:app.compact ? 9 : 10;color:Theme.frosted ? Theme.muted : "#5d5e69"}
-        IconLabel {visible:!row.queued;width:15;height:15;icon.source:"qrc:/icons/play-outline.svg";icon.width:15;icon.height:15;icon.color:"#6b647a"}
+        IconLabel {visible:!row.queued && !row.browseResult;width:15;height:15;icon.source:"qrc:/icons/play-outline.svg";icon.width:15;icon.height:15;icon.color:"#6b647a"}
     }
-    IconButton {id:trackActions;objectName:"trackMenu-"+row.entry.key;anchors.right:parent.right;anchors.rightMargin:app.compact ? 0 : 8;anchors.verticalCenter:parent.verticalCenter;visible:!row.queued && !row.isLocal;implicitWidth:32;implicitHeight:36;buttonRadius:8;iconSize:19;glyph:"more";text:Theme.t("Действия с треком: ")+(row.entry.title || "");onClicked:row.actions().openBelow(trackActions,5)}
+    IconButton {
+        anchors.right:parent.right;anchors.rightMargin:app.compact ? 0 : 8;anchors.verticalCenter:parent.verticalCenter
+        visible:row.browseResult && !!row.entry.playlist
+        readonly property bool current:visible && row.entry.playlist===app.vm.playingPlaylist && !!app.vm.active
+        glyph:current && !app.vm.paused ? "pause-filled" : "play-filled"
+        text:current && !app.vm.paused ? Theme.t("Пауза") : Theme.t("Слушать")
+        enabled:!app.vm.resolving && !app.vm.queueLoading
+        onClicked:if(current)backend.command("toggle");else backend.command("play",{key:row.entry.key})
+    }
+    IconButton {id:trackActions;objectName:"trackMenu-"+row.entry.key;anchors.right:parent.right;anchors.rightMargin:app.compact ? 0 : 8;anchors.verticalCenter:parent.verticalCenter;visible:!row.queued && !row.isLocal && !row.browseResult;implicitWidth:32;implicitHeight:36;buttonRadius:8;iconSize:19;glyph:"more";text:Theme.t("Действия с треком: ")+(row.entry.title || "");onClicked:row.actions().openBelow(trackActions,5)}
     Loader {
         anchors.right:parent.right;anchors.rightMargin:app.compact ? 0 : 8;anchors.verticalCenter:parent.verticalCenter
         active:!row.queued && row.isLocal
@@ -107,6 +117,12 @@ ItemDelegate {
             UiMenuItem {icon.source:"qrc:/icons/list-plus.svg"; text:Theme.t("Добавить в очередь"); shown:!row.queued; onTriggered:backend.command("enqueue",{key:row.entry.key}) }
             UiMenuItem { text:Theme.t("Поделиться"); shown:row.queued && row.entry.source!=="local";icon.source:"qrc:/icons/share.svg"; onTriggered:backend.command("share",{key:row.entry.key,generation:row.entry.generation || app.vm.playbackGeneration}) }
             UiMenuItem {icon.source:"qrc:/icons/plus.svg"; text:Theme.t("Добавить в плейлист"); shown:row.entry.source!=="local"; onTriggered:app.addToPlaylist(row.entry.key) }
+            UiMenuItem {
+                shown:!!row.entry.key && !!row.entry.artists?.length && !row.browseResult
+                text:Theme.t("Пропускать артиста") + " · " + (row.entry.artists?.[0] || "")
+                onTriggered:backend.command("ban-artist",{key:row.entry.key,artist:row.entry.artists[0]})
+            }
+            UiMenuItem {text:Theme.t("В банлист");shown:!!row.entry.key;onTriggered:backend.command("ban-track",{key:row.entry.key})}
             MenuSeparator {visible:row.editablePlaylist;implicitHeight:row.editablePlaylist ? 9 : 0;height:implicitHeight;topPadding:4;bottomPadding:4;contentItem:Rectangle {implicitHeight:1;color:Theme.line}}
             UiMenuItem {icon.source:"qrc:/icons/arrow-up.svg";text:Theme.t("Переместить выше");shown:row.editablePlaylist && row.playlistCanMoveUp;enabled:!app.vm.playlistBusy;onTriggered:backend.command("playlist-item",{key:row.entry.key,generation:app.vm.pageGeneration,operation:"up"})}
             UiMenuItem {icon.source:"qrc:/icons/arrow-down.svg";text:Theme.t("Переместить ниже");shown:row.editablePlaylist && row.playlistCanMoveDown;enabled:!app.vm.playlistBusy;onTriggered:backend.command("playlist-item",{key:row.entry.key,generation:app.vm.pageGeneration,operation:"down"})}
@@ -116,7 +132,7 @@ ItemDelegate {
             UiMenuItem { text: Theme.t("Убрать из очереди"); shown:row.queued; enabled: row.entry.index!==app.vm.queueIndex; onTriggered: backend.command("remove-queued",{positions:[row.entry.index],generation:row.entry.generation}) }
         }
     }
-    TapHandler { acceptedButtons: Qt.RightButton; onTapped: row.actions().popup() }
+    TapHandler { enabled:!row.browseResult; acceptedButtons: Qt.RightButton; onTapped: row.actions().popup() }
         onClicked: {if(selecting)selectionToggled();else if (queued) backend.command("select", {index:entry.index, generation:entry.generation}); else if(entry.available!==false) app.perform(entry) }
         Accessible.name: entry.title || Theme.t("Трек")
     }

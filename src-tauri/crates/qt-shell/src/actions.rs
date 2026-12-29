@@ -200,14 +200,39 @@ impl Backend {
                     }
                 }
             }
-            "diagnostics" | "copy-diagnostics" | "clear-diagnostics" => {
+            "diagnostics" | "export-diagnostics" | "copy-diagnostics" | "clear-diagnostics" => {
                 if action == "clear-diagnostics" {
                     self.player.diagnostics.clear();
                 }
                 let player = self.player.snapshot().await;
-                let report=serde_json::to_string_pretty(&json!({"schema":1,"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,"shell":"qt-quick","audioEngine":"embedded-libmpv","extractor":"native-rust","player":{"active":player.active,"paused":player.paused,"buffering":player.buffering},"events":self.player.diagnostics.snapshot()})).map_err(|_|"Не удалось подготовить отчёт")?;
+                let events = self.player.diagnostics.snapshot();
+                let view = self.owner.shared_snapshot();
+                let report = serde_json::to_string_pretty(&json!({
+                    "schema":2, "version":env!("CARGO_PKG_VERSION"),
+                    "platform":std::env::consts::OS, "architecture":std::env::consts::ARCH,
+                    "shell":"qt-quick", "audioEngine":"embedded-libmpv", "extractor":"native-rust",
+                    "listening":self.player.listening.status(),
+                    "authenticated":self.api.authenticated().await,
+                    "queue":{
+                        "count":view.queue.as_ref().map_or(0,|q|q.items.len()),
+                        "index":view.index, "radio":view.queue.as_ref().is_some_and(|q|q.dynamic),
+                        "generation":view.playback_generation
+                    },
+                    "player":{"active":player.active,"paused":player.paused,"buffering":player.buffering},
+                    "events":events
+                })).map_err(|_|"Не удалось подготовить отчёт")?;
+                if action == "export-diagnostics" {
+                    if args["_account"] != self.api.session_generation().to_string() {
+                        return Ok(());
+                    }
+                    let saved = dirs::download_dir()
+                        .is_some_and(|dir| export_report(&dir, &report).is_ok());
+                    state(
+                        json!({"notice":if saved{"Отчёт сохранён в Загрузки"}else{"Не удалось сохранить файл. Скопируй отчёт."}}),
+                    );
+                }
                 state(
-                    json!({"diagnostics":report,"diagnosticsCopied":false,"diagnosticEvents":self.player.diagnostics.snapshot()}),
+                    json!({"diagnostics":report,"diagnosticsCopied":false,"diagnosticEvents":events}),
                 );
                 if action == "copy-diagnostics" {
                     publish(
@@ -240,4 +265,35 @@ fn switch_share_service_keeps_the_video() {
     assert_eq!(regular, "https://www.youtube.com/watch?v=VL123456789");
     assert_eq!(service_link(&regular, false).as_deref(), Some(music));
     assert!(service_link("https://example.com/watch?v=VL123456789", true).is_none());
+}
+
+fn export_report(dir: &std::path::Path, report: &str) -> Result<(), String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "clock")?
+        .as_nanos();
+    let path = dir.join(format!("neisora-{stamp}.json"));
+    neisora_core::api::private_write(&path, report.as_bytes())
+}
+
+#[test]
+fn export_writes_only_the_supplied_report() {
+    let dir = std::env::temp_dir().join(format!("neisora-report-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    export_report(&dir, "{}").unwrap();
+    let file = std::fs::read_dir(&dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(file.extension().unwrap(), "json");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
