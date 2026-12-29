@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 root = Path.cwd()
 shell = root / 'src-tauri/crates/qt-shell'
@@ -17,7 +18,7 @@ win = system == 'Windows'
 mac = system == 'Darwin'
 suffix = '.exe' if win else ''
 qt = Path(os.environ['QT_ROOT_DIR'])
-tag = 'neisora-2.0.3-rc.4'
+tag = 'neisora-2.0.3-rc.5'
 out = root / 'distribution'
 bundle = out / tag
 app = bundle / 'neisora.app'
@@ -40,6 +41,10 @@ def windows():
         shutil.copy2(Path(os.environ['MPV_LIB_DIR']) / name, binary)
     run(qt / 'bin/windeployqt.exe', '--release', '--qmldir', qml,
         '--no-translations', '--no-compiler-runtime', program)
+    (binary / 'qt.conf').write_text('[Paths]\nPrefix=.\nPlugins=.\nQmlImports=qml\n', encoding='ascii')
+    for required in ('platforms/qwindows.dll', 'Qt6Core.dll', 'Qt6Gui.dll', 'neisora-login.exe'):
+        if not (binary / required).is_file():
+            raise RuntimeError(f'Missing Windows runtime component: {required}')
     vswhere = Path(os.environ['ProgramFiles(x86)']) / 'Microsoft Visual Studio/Installer/vswhere.exe'
     vs = Path(output(vswhere, '-latest', '-products', '*', '-property', 'installationPath'))
     crt = sorted(vs.glob('VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT'))[-1]
@@ -238,7 +243,7 @@ def mac_disk(name):
             run('hdiutil', 'detach', mount)
 
 
-def check(executable=None):
+def check(executable=None, *, foreign_qt=False):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(('QT_', 'QML', 'DYLD_', 'LD_LIBRARY_PATH'))}
     env['PATH'] = os.pathsep.join(p for p in env['PATH'].split(os.pathsep)
@@ -251,6 +256,8 @@ def check(executable=None):
         env['APPIMAGE_EXTRACT_AND_RUN'] = '1'
     with tempfile.TemporaryDirectory() as tmp:
         env.update(HOME=tmp, XDG_CONFIG_HOME=tmp, XDG_DATA_HOME=tmp, XDG_CACHE_HOME=tmp)
+        if foreign_qt:
+            env.update(QT_QPA_PLATFORM='invalid', QT_PLUGIN_PATH=tmp, QT_QPA_PLATFORM_PLUGIN_PATH=tmp)
         run(exe, '--version', cwd=tmp, env=env, timeout=30)
         run(exe, '--check-package', cwd=tmp, env=env, timeout=30)
 
@@ -284,7 +291,14 @@ def main():
         mac_disk(name)
     elif win:
         check_windows_exe(program)
-        shutil.make_archive(name + '-portable', 'zip', out, tag)
+        archive = shutil.make_archive(name + '-portable', 'zip', out, tag)
+        # Match a clean extraction by a user, including Unicode and a different cwd.
+        with tempfile.TemporaryDirectory() as tmp:
+            extracted = Path(tmp) / 'Музыка и плейлисты'
+            with zipfile.ZipFile(archive) as packed:
+                packed.extractall(extracted)
+            check(extracted / tag / program.name, foreign_qt=True)
+        windows_installer(name)
     else:
         run('tar', '-czf', root / (name + '-portable.tar.gz'), '-C', out, tag)
         image = root / (name + '.AppImage')

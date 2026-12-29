@@ -87,7 +87,7 @@ Flickable {
                 property bool inViewport:visible && feed.visible && y+height>feed.contentY-300 && y<feed.contentY+feed.height+300
                 visible:feed.hasFeed
                 width:feed.width;height:visible && item ? item.implicitHeight+34 : 0
-                sourceComponent:sectionData.cards && app.page!=="search" ? feedSection : songSection
+                sourceComponent:sectionData.again ? againSection : sectionData.cards && app.page!=="search" ? feedSection : songSection
             }
         }
         Item {width:feed.width;height:moreFeed.visible ? moreFeed.height+25 : 0
@@ -368,6 +368,109 @@ Flickable {
         background:Rectangle {radius:height/2;color:tab.hovered ? Theme.surface : tab.selected ? Qt.alpha(Theme.accent,.12) : "transparent";border.width:1;border.color:tab.selected ? Theme.accent : Theme.line}
         Rectangle {anchors.fill:parent;anchors.margins:-6;radius:height/2;color:"transparent";border.width:2;border.color:Theme.accent;visible:tab.visualFocus}
     }
+    Component {
+        id: againSection
+        Column {
+            id: again
+            objectName:"listenAgain"
+            width:feed.width
+            spacing:14
+            readonly property var entries:parent.sectionData.items
+            readonly property int pages:Math.ceil(entries.length/9)
+            readonly property bool compactTiles:width<670
+            property int page:0
+            onPagesChanged:page=Math.max(0,Math.min(page,pages-1))
+            RowLayout {
+                width:parent.width
+                SectionHeading {
+                    Layout.fillWidth:true
+                    section:again.parent.sectionData
+                    mobile:app.mobile
+                    showNumber:false
+                }
+                ShelfArrow {
+                    objectName:"againPrevious"
+                    visible:again.pages>1; enabled:again.page>0
+                    glyph:"chevron-left";text:Theme.t("Листать назад")
+                    onClicked:again.page--
+                }
+                ShelfArrow {
+                    objectName:"againNext"
+                    visible:again.pages>1; enabled:again.page+1<again.pages
+                    glyph:"chevron-right";text:Theme.t("Листать вперёд")
+                    onClicked:again.page++
+                }
+            }
+            Grid {
+                id:tiles
+                width:parent.width;columns:3
+                spacing:again.compactTiles ? 6 : 10
+                readonly property int tileWidth:Math.floor((width-2*spacing)/3)
+                Repeater {
+                    model:again.entries.slice(again.page*9,again.page*9+9)
+                    delegate: ItemDelegate {
+                        id:tile
+                        required property var modelData
+                        objectName:"again-"+modelData.key
+                        width:tiles.tileWidth
+                        height:again.compactTiles ? width : 72
+                        hoverEnabled:true
+                        padding:0
+                        Accessible.name:modelData.title
+                        onClicked:app.perform(modelData)
+                        onVisualFocusChanged:if(visualFocus)feed.revealControl(tile)
+                        background:Rectangle {
+                            color:tile.hovered ? Qt.alpha(Theme.accent,.14) : Theme.surface
+                            radius:10
+                            border.color:tile.visualFocus ? Theme.accent : Theme.line
+                            border.width:tile.visualFocus ? 2 : 1
+                        }
+                        contentItem:Item {
+                            Cover {
+                                id:againCover
+                                anchors.verticalCenter:parent.verticalCenter
+                                x:again.compactTiles ? 0 : 7
+                                width:again.compactTiles ? parent.width : 58;height:width
+                                imageKey:tile.modelData.image || ""
+                                pixelSize:again.compactTiles ? 192 : 96
+                                placeholderGradient:true
+                                radius:again.compactTiles ? 10 : 6
+                                outlineColor:Theme.accent
+                                outlineWidth:tile.visualFocus ? 2 : 0
+                                Rectangle {
+                                    visible:again.compactTiles;anchors.fill:parent;radius:parent.radius
+                                    gradient:Gradient {
+                                        GradientStop { position:0.35;color:"transparent" }
+                                        GradientStop { position:1;color:"#ed08080d" }
+                                    }
+                                }
+                            }
+                            Column {
+                                x:again.compactTiles ? 8 : 77
+                                y:again.compactTiles ? parent.height-height-8 : (parent.height-height)/2
+                                width:Math.max(1,parent.width-x-10)
+                                spacing:5
+                                T {width:parent.width;text:tile.modelData.title || "";font.weight:Font.DemiBold;font.pixelSize:again.compactTiles ? 12 : 13;color:again.compactTiles ? "white" : Theme.text}
+                                T {width:parent.width;text:tile.modelData.subtitle || "";visible:!again.compactTiles && !!text;font.pixelSize:11;color:Theme.muted}
+                            }
+                        }
+                    }
+                }
+            }
+            PageIndicator {
+                anchors.horizontalCenter:parent.horizontalCenter
+                visible:count>1;interactive:true
+                count:again.pages
+                currentIndex:again.page
+                onCurrentIndexChanged:if(currentIndex>=0 && currentIndex<again.pages)again.page=currentIndex
+                delegate:Rectangle {
+                    required property int index
+                    implicitWidth:7;implicitHeight:7;radius:4
+                    color:index===again.page ? Theme.accent : Qt.alpha(Theme.text,.25)
+                }
+            }
+        }
+    }
     Component {id:songSection;Column {
         id:section
         property var sectionData:parent.sectionData || ({items:[]})
@@ -382,21 +485,21 @@ Flickable {
         SectionHeading {fallbackTitle:app.page==="search" ? Theme.t("Результаты") : Theme.t("Треки");mobile:app.mobile;width:parent.width;section:section.sectionData;number:section.parent.index}
         Item {
             id:tracksRegion
-            readonly property int rowCount:Math.ceil(section.sectionData.items.length/(app.twoColumns ? 2 : 1))
+            readonly property int rowCount:section.sectionData.items.length
             width:parent.width;height:rowCount*Theme.songRowHeight+Math.max(0,rowCount-1)*Theme.trackRowGap
             ListView {
                 id:tracks
                 property real offset:Math.max(0,Math.min(tracksRegion.height-height,feed.contentY-section.absoluteY-tracksRegion.y-200))
                 y:offset;width:parent.width;height:Math.min(tracksRegion.height,feed.height+400)
                 contentY:offset;clip:true;interactive:false;reuseItems:true;cacheBuffer:116;spacing:Theme.trackRowGap
-                model:section.inViewport ? Math.ceil(section.sectionData.items.length/(app.twoColumns ? 2 : 1)) : 0
-                delegate:Row {
-                    id:pair
+                model:section.inViewport ? section.sectionData.items.length : 0
+                delegate:TrackRow {
                     required property int index
-                    width:tracks.width;height:Theme.songRowHeight;spacing:20
-                    property int first:index*(app.twoColumns ? 2 : 1)
-                    TrackRow {width:app.twoColumns ? (tracks.width-20)/2 : tracks.width;app:feed.app;entry:section.sectionData.items[pair.first] || ({});playlistCanMoveUp:section.canMove(pair.first,true);playlistCanMoveDown:section.canMove(pair.first,false)}
-                    TrackRow {width:(tracks.width-20)/2;visible:app.twoColumns && pair.first+1<section.sectionData.items.length;app:feed.app;entry:section.sectionData.items[pair.first+1] || ({});playlistCanMoveUp:section.canMove(pair.first+1,true);playlistCanMoveDown:section.canMove(pair.first+1,false)}
+                    width:tracks.width;height:Theme.songRowHeight
+                    app:feed.app
+                    entry:section.sectionData.items[index] || ({})
+                    playlistCanMoveUp:section.canMove(index,true)
+                    playlistCanMoveDown:section.canMove(index,false)
                 }
             }
         }

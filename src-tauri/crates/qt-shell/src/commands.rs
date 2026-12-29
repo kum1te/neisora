@@ -159,6 +159,9 @@ enum Command {
         id: String,
     },
     AudioRefresh,
+    CheckListening {
+        generation: String,
+    },
     ListeningSync {
         enabled: bool,
     },
@@ -321,7 +324,9 @@ pub(super) fn parse(raw: &[u8]) -> Option<(String, Value, Option<u64>)> {
         Command::Share { key, generation } => {
             bounded(&key, 128) && (key != "current" || generation.parse::<u64>().is_ok())
         }
-        Command::SaveCollection { generation, .. } => generation.parse::<u64>().is_ok(),
+        Command::CheckListening { generation } | Command::SaveCollection { generation, .. } => {
+            generation.parse::<u64>().is_ok()
+        }
         Command::PlaylistCreate {
             title,
             description,

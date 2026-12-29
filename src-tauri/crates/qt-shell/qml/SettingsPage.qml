@@ -75,6 +75,21 @@ ScrollView {
                 }
             }
             T {Layout.fillWidth:true;Layout.topMargin:-6;visible:!!Theme.t(page.vm.listeningError) || page.listening.enabled;text:Theme.t(page.vm.listeningError) || (!page.vm.authenticated ? Theme.t("Для синхронизации войди в аккаунт.") : page.listening.state==="registered" ? Theme.t("YouTube принял старт без интервалов прослушивания.") : page.listening.state==="sent" ? Theme.t("Данные прослушивания отправлены в YouTube.") : page.listening.state==="unavailable" ? Theme.t("YouTube не предоставил данные для учёта этого трека.") : page.listening.state==="login" ? Theme.t("YouTube запрашивает повторный вход.") : page.listening.state==="limited" ? Theme.t("YouTube временно ограничил запросы.") : page.listening.state==="rejected" ? Theme.t("YouTube отклонил отчёт о прослушивании.") : page.listening.state==="failed" ? Theme.t("Не удалось передать данные. Проверь подключение.") : Theme.t("Ожидаем воспроизведения трека YouTube Music."));font.pixelSize:12;color:Theme.t(page.vm.listeningError) ? "#ffaaaa" : Theme.accent;wrapMode:Text.WordWrap;elide:Text.ElideNone;cssLineHeight:1.8}
+            UiBusyButton {
+                objectName:"checkListening"
+                visible:!!page.vm.authenticated
+                enabled:!busy && !!page.app.current.id && page.app.current.source!=="local" && !!page.vm.playbackGeneration
+                busy:!!page.vm.historyChecking
+                text:Theme.t("Проверить историю YouTube Music")
+                icon.source:"qrc:/icons/refresh.svg"
+                onClicked:backend.command("check-listening",{generation:page.vm.playbackGeneration})
+            }
+            T {
+                Layout.fillWidth:true
+                visible:!!page.vm.authenticated
+                text:Theme.t(page.vm.historyCheck) || Theme.t("Проверь историю до и после смены трека. YouTube может обновить её с задержкой.")
+                font.pixelSize:12;color:Theme.muted;wrapMode:Text.WordWrap;elide:Text.ElideNone;cssLineHeight:1.55
+            }
         }
         Section {
             id:discordPane

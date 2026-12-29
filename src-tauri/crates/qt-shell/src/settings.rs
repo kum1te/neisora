@@ -98,6 +98,51 @@ impl Backend {
         }
         Ok(())
     }
+    async fn check_listening(&self, args: &Value) {
+        let account = self.api.session_generation();
+        let snapshot = self.owner.shared_snapshot();
+        let generation = snapshot.playback_generation;
+        if args["generation"] != generation.to_string() || args["_account"] != account.to_string() {
+            return;
+        }
+        let Some(item) = snapshot
+            .queue
+            .as_ref()
+            .and_then(|q| q.items.get(snapshot.index))
+        else {
+            return;
+        };
+        if item.source.as_deref() == Some("local") || item.id.is_empty() {
+            return;
+        }
+        let request = self.history_check.fetch_add(1, Ordering::AcqRel) + 1;
+        let show = |busy: bool, message: &str| {
+            publish(
+                json!({"type":"state","accountGeneration":account.to_string(),
+            "playbackGeneration":generation.to_string(),"state":{"historyChecking":busy,"historyCheck":message}}),
+            )
+        };
+        show(true, "");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.api.recent_music(account),
+        )
+        .await;
+        let mut last = self.history_head.lock().unwrap();
+        if self.history_check.load(Ordering::Acquire) != request
+            || self.api.session_generation() != account
+            || self.owner.playback_generation() != generation
+        {
+            return;
+        }
+        let Ok(Ok(feed)) = result else {
+            show(false, "Не удалось проверить историю YouTube Music.");
+            return;
+        };
+        let message = history_result(&feed, &item.id, account, &mut last);
+        show(false, message);
+    }
+
     pub(super) async fn settings_command(
         &self,
         action: &str,
@@ -191,6 +236,7 @@ impl Backend {
             "audio-refresh" => {
                 self.update_audio(None).await;
             }
+            "check-listening" => self.check_listening(args).await,
             "listening-sync" => {
                 if self
                     .listening_busy
@@ -237,4 +283,52 @@ impl Backend {
         }
         Ok(())
     }
+}
+
+fn history_result(
+    feed: &Feed,
+    target: &str,
+    account: u64,
+    last: &mut Option<(u64, String)>,
+) -> &'static str {
+    let mut ids = feed
+        .sections
+        .iter()
+        .flat_map(|s| s.items.iter())
+        .filter(|i| i.kind == "song" && !i.id.is_empty())
+        .map(|i| i.id.as_str());
+    let Some(first) = ids.next() else {
+        return "В истории YouTube Music нет доступных треков.";
+    };
+    let changed = last
+        .as_ref()
+        .is_some_and(|(a, id)| *a == account && id != first);
+    let message = if first == target && changed {
+        "С прошлой проверки этот трек вышел на первое место в истории YouTube Music."
+    } else if first == target {
+        "Этот трек первый в истории YouTube Music."
+    } else if ids.any(|id| id == target) {
+        "Трек есть в недавней истории. Это может быть прошлое прослушивание."
+    } else {
+        "Трека пока нет среди последних записей. Проверь позже или убедись, что история YouTube включена."
+    };
+    *last = Some((account, first.to_owned()));
+    message
+}
+#[test]
+fn history_requires_a_new_head_in_the_same_account_to_confirm_change() {
+    let feed = neisora_core::model::feed(
+        &json!({"musicShelfRenderer":{"contents":[
+            {"musicResponsiveListItemRenderer":{"title":{"simpleText":"First"},"playlistItemData":{"videoId":"abcdefghijk"}}},
+            {"musicResponsiveListItemRenderer":{"title":{"simpleText":"Old"},"playlistItemData":{"videoId":"12345678901"}}}
+        ]}}),
+        true,
+    );
+    let mut last = Some((1, "12345678901".to_string()));
+    assert!(history_result(&feed, "abcdefghijk", 1, &mut last).starts_with("С прошлой"));
+    assert!(history_result(&feed, "abcdefghijk", 1, &mut last).starts_with("Этот трек"));
+    assert!(history_result(&feed, "12345678901", 1, &mut last).contains("прошлое"));
+    assert!(history_result(&feed, "aaaaaaaaaaa", 1, &mut last).contains("пока нет"));
+    last = Some((2, "12345678901".to_string()));
+    assert!(history_result(&feed, "abcdefghijk", 1, &mut last).starts_with("Этот трек"));
 }

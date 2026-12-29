@@ -43,6 +43,8 @@ impl Drop for Reset<'_> {
 }
 impl Backend {
     async fn invalidate_account(&self) -> Result<(), String> {
+        self.history_check.fetch_add(1, Ordering::AcqRel);
+        *self.history_head.lock().unwrap() = None;
         self.player.diagnostics.clear();
         state(json!({"diagnostics":"","diagnosticEvents":[],"diagnosticsCopied":false}));
         self.page.fetch_add(1, Ordering::AcqRel);
@@ -103,7 +105,7 @@ impl Backend {
             json!({
                 "playbackGeneration":snapshot.playback_generation.to_string(),
                 "pageGeneration":self.page.load(Ordering::Acquire).to_string(),
-                "current":{},"queueLoading":false,"pendingKey":"",
+                "historyChecking":false,"historyCheck":"","current":{},"queueLoading":false,"pendingKey":"",
                 "active":false,"paused":true,"buffering":false,"position":0,"duration":0,"sections":[],
                 "page":if self.settings_active.load(Ordering::Acquire){"settings"}else{"home"},
                 "title":if self.settings_active.load(Ordering::Acquire){"Настройки"}else{"Для тебя"},

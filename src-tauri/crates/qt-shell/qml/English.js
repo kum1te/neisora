@@ -1,5 +1,14 @@
 .pragma library
 var messages = {
+    "Послушать ещё раз": "Listen again",
+    "Проверить историю YouTube Music": "Check YouTube Music history",
+    "Проверь историю до и после смены трека. YouTube может обновить её с задержкой.": "Check before and after switching tracks. YouTube history can take time to update.",
+    "Не удалось проверить историю YouTube Music.": "Could not check YouTube Music history.",
+    "В истории YouTube Music нет доступных треков.": "No tracks available in YouTube Music history.",
+    "С прошлой проверки этот трек вышел на первое место в истории YouTube Music.": "This track moved to the top of YouTube Music history since your last check.",
+    "Этот трек первый в истории YouTube Music.": "This track is first in YouTube Music history.",
+    "Трек есть в недавней истории. Это может быть прошлое прослушивание.": "This track is in recent history. It may be from an earlier play.",
+    "Трека пока нет среди последних записей. Проверь позже или убедись, что история YouTube включена.": "No match in recent history yet. Check later or make sure YouTube history is enabled.",
     "Показывать трек, исполнителя и прогресс в профиле Discord. При паузе статус исчезает.": "Show the track, artist and progress on your Discord profile. Pausing clears your status.",
     "Сохранить ID": "Save ID",
     "Вернуть ID neisora": "Restore neisora ID",

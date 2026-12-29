@@ -150,6 +150,8 @@ struct Backend {
     audio_busy: AtomicBool,
     bans: Mutex<bans::List>,
     listening_busy: AtomicBool,
+    history_check: AtomicU64,
+    history_head: Mutex<Option<(u64, String)>>,
     visualizer_revision: AtomicU64,
     visualizer_gate: tokio::sync::Mutex<()>,
     system_output: Mutex<String>,
@@ -314,7 +316,7 @@ impl Backend {
         );
         self.image(item);
         self.play_state(generation,
-            json!({"current":self.current_presentation(item),"playbackGeneration":generation.to_string(),"likeBusy":false,"position":0,"duration":0,"playerStatus":"Подключаем трек…","buffering":true,"resolving":true,"active":false}),
+            json!({"historyCheck":"","historyChecking":false,"current":self.current_presentation(item),"playbackGeneration":generation.to_string(),"likeBusy":false,"position":0,"duration":0,"playerStatus":"Подключаем трек…","buffering":true,"resolving":true,"active":false}),
         );
         self.load_like(item);
     }
@@ -427,6 +429,7 @@ impl Backend {
             | "follow-wallpaper"
             | "audio-output"
             | "audio-refresh"
+            | "check-listening"
             | "listening-sync"
             | "sleep" => {
                 return self.settings_command(&action, &args, intent).await;
@@ -1046,6 +1049,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("neisora-qt {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // A packaged Windows build must not load a different Qt installation's
+    // platform plugin via inherited environment variables.
+    #[cfg(windows)]
+    if let Some(dir) = std::env::current_exe()?
+        .parent()
+        .filter(|dir| dir.join("qt.conf").is_file())
+    {
+        for key in [
+            "QT_PLUGIN_PATH",
+            "QT_QPA_PLATFORM_PLUGIN_PATH",
+            "QML_IMPORT_PATH",
+            "QML2_IMPORT_PATH",
+        ] {
+            std::env::remove_var(key);
+        }
+        std::env::set_var("QT_QPA_PLATFORM", "windows");
+        std::env::set_var("QT_QPA_PLATFORM_PLUGIN_PATH", dir.join("platforms"));
+    }
     // Set process-local defaults before any worker threads or Qt plugins start.
     unsafe { neisora_qt_memory_defaults() };
     let capture = args
@@ -1188,6 +1209,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         wallpaper_theme: Mutex::new(None),
         audio_busy: AtomicBool::new(false),
         listening_busy: AtomicBool::new(false),
+        history_check: AtomicU64::new(0),
+        history_head: Mutex::new(None),
         visualizer_revision: AtomicU64::new(0),
         visualizer_gate: tokio::sync::Mutex::new(()),
         system_output: Mutex::default(),

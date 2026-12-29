@@ -1,6 +1,70 @@
 use super::*;
 use std::time::{Duration, Instant};
 
+const AGAIN: &str = "Послушать ещё раз";
+
+fn is_again(title: &str) -> bool {
+    matches!(
+        title.trim().to_lowercase().replace('ё', "е").as_str(),
+        "listen again"
+            | "play again"
+            | "послушать еще раз"
+            | "послушайте еще раз"
+            | "слушать снова"
+            | "слушать еще раз"
+            | "послушайте снова"
+    )
+}
+
+fn add_again(home: &mut Feed, history: Option<Feed>, turn: usize, blocked: impl Fn(&Item) -> bool) {
+    if !home.authenticated {
+        return;
+    }
+    let native = home
+        .sections
+        .iter()
+        .position(|section| is_again(&section.title));
+    let mut pool = native
+        .map(|index| home.sections.remove(index).items)
+        .unwrap_or_default();
+    if let Some(history) = history.filter(|f| f.authenticated) {
+        pool.extend(
+            history
+                .sections
+                .into_iter()
+                .flat_map(|s| s.items)
+                .filter(|i| i.kind == "song")
+                .take(60),
+        );
+    }
+    let mut seen = HashSet::new();
+    pool.retain(|i| {
+        !i.id.is_empty()
+            && i.kind != "artist"
+            && i.available != Some(false)
+            && i.source.as_deref() != Some("local")
+            && !blocked(i)
+            && seen.insert(i.id.clone())
+    });
+    if pool.is_empty() {
+        return;
+    }
+    // Keep the first few provider picks anchored and vary the remaining page.
+    let pinned = pool.len().saturating_sub(2).min(3);
+    let tail = &mut pool[pinned..];
+    let step = if tail.len() > 6 { 4 } else { 1 };
+    tail.rotate_left(turn.wrapping_mul(step) % tail.len());
+    pool.truncate(27);
+    home.sections.insert(
+        0,
+        neisora_core::model::Section {
+            title: AGAIN.into(),
+            subtitle: String::new(),
+            items: pool,
+        },
+    );
+}
+
 const TAB_TTL: Duration = Duration::from_secs(300);
 
 struct CachedTab {
@@ -83,6 +147,7 @@ pub(super) struct Navigation {
     entries: Vec<Target>,
     tabs: Tabs,
     cursor: usize,
+    home_turn: usize,
 }
 impl Navigation {
     pub(super) fn invalidate_tabs(&mut self) {
@@ -302,6 +367,9 @@ impl Backend {
                     account,
                 });
             if action == "refresh" {
+                if target.action == "home" {
+                    navigation.home_turn = navigation.home_turn.wrapping_add(1);
+                }
                 if let Some(key) = Tabs::key(&target.action, &target.args) {
                     navigation.tabs.entries.remove(&key);
                 }
@@ -324,6 +392,25 @@ impl Backend {
             self.load_feed(&target.action, target.args, request).await
         }
     }
+    async fn home_feed(&self, account: u64, authenticated: bool) -> Result<Feed, String> {
+        let turn = self.navigation.lock().unwrap().home_turn;
+        let home = self.api.browse(json!({"browseId":"FEmusic_home"}));
+        if !authenticated {
+            return home.await;
+        }
+        let recent =
+            tokio::time::timeout(Duration::from_millis(2500), self.api.recent_music(account));
+        let (home, recent) = tokio::join!(home, recent);
+        let mut home = home?;
+        if self.api.session_generation() != account {
+            return Err("Сессия изменилась".into());
+        }
+        add_again(&mut home, recent.ok().and_then(Result::ok), turn, |i| {
+            self.blocked(i)
+        });
+        Ok(home)
+    }
+
     pub(super) async fn load_feed(
         self: Arc<Self>,
         action: &str,
@@ -472,7 +559,7 @@ impl Backend {
                     (
                         "home",
                         "Для тебя".into(),
-                        self.api.browse(json!({"browseId":"FEmusic_home"})).await,
+                        self.home_feed(account, authenticated).await,
                     )
                 }
             };
@@ -575,7 +662,7 @@ impl Backend {
                 items.push(shown);
             }
             if !items.is_empty() {
-                sections.push(json!({"title":section.title,"subtitle":section.subtitle,"cards":section.items.iter().any(|i|i.kind != "song"),"items":items}));
+                sections.push(json!({"again":page=="home" && section.title==AGAIN,"title":section.title,"subtitle":section.subtitle,"cards":section.items.iter().any(|i|i.kind != "song"),"items":items}));
             }
         }
         if self.page.load(Ordering::Acquire) != request {
@@ -606,6 +693,56 @@ impl Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn again_rotates_history_without_duplicates_or_banned_tracks() {
+        let feed = |title: &str, ids: Vec<usize>| {
+            let items = ids
+                .into_iter()
+                .map(|n| {
+                    json!({"musicResponsiveListItemRenderer":{
+                        "title":{"simpleText":format!("Song {n}")},
+                        "playlistItemData":{"videoId":format!("{n:011}")}
+                    }})
+                })
+                .collect::<Vec<_>>();
+            neisora_core::model::feed(
+                &json!({"contents":[{"musicShelfRenderer":{
+                    "title":{"simpleText":title},"contents":items
+                }}]}),
+                true,
+            )
+        };
+        let build = |turn| {
+            let mut home = feed("Listen again", vec![0, 1, 2]);
+            add_again(
+                &mut home,
+                Some(feed("Today", (0..40).collect())),
+                turn,
+                |i| i.title == "Song 6",
+            );
+            assert_eq!(home.sections.len(), 1);
+            let section = home.sections.remove(0);
+            assert_eq!(section.title, AGAIN);
+            assert_eq!(section.items.len(), 27);
+            let ids = section
+                .items
+                .into_iter()
+                .map(|i| i.title)
+                .collect::<Vec<_>>();
+            assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 27);
+            assert!(!ids.iter().any(|i| i == "Song 6"));
+            ids
+        };
+        let first = build(0);
+        let next = build(1);
+        assert_eq!(first[..3], next[..3]);
+        assert_ne!(first[..9], next[..9]);
+        let mut guest = feed("Other", vec![1]);
+        guest.authenticated = false;
+        add_again(&mut guest, Some(feed("Today", vec![2])), 1, |_| false);
+        assert_eq!(guest.sections[0].title, "Other");
+    }
 
     #[test]
     fn tab_cache_obeys_session_language_ttl_and_mutations() {

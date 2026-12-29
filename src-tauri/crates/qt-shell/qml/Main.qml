@@ -118,7 +118,6 @@ ApplicationWindow {
     property int contentRightMargin:frosted ? shellInset+(compact ? 12 : mobile ? 16 : small ? 22 : 28)+1+(contentScrolls ? 6 : 0) : (reserveQueue ? queueWidth+contentMargin : contentMargin)+(contentScrolls ? 6 : 0)
     property int contentMargin: frosted ? (mobile ? 8 : 12)+(compact ? 12 : mobile ? 16 : small ? 22 : 28)+1 : compact ? 14 : mobile ? 18 : width>=1600 ? 55 : width>1150 ? 42 : width>1000 ? 28 : 24
     property int cardGap: frosted ? (mobile ? 12 : 16) : mobile ? 12 : width>=1600 ? 20 : width>1150 ? 16 : 14
-    property bool twoColumns: width>=1250 && !queueOpen
     property int cardColumns:mobile ? 2 : frosted ? (width>=1600 ? (queueOpen ? 5 : 6) : small || queueOpen ? 3 : 4) : reserveQueue && width<=1150 ? 2 : width>=1600 ? 6 : width>1150 ? 5 : 4
     function cardWidth(available){return mobile ? (frosted ? 125 : 130) : (available-(cardColumns-1)*cardGap)/cardColumns}
     property int queueWidth:width>760 ? (frosted ? 314 : 330) : Math.min(frosted ? 340 : 360,width-sidebarWidth-shellInset*2)

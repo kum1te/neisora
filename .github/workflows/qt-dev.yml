@@ -83,9 +83,21 @@ jobs:
       - name: Deploy runtime and check packaged startup
         run: python tools/qt-package.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: runner.os == 'Windows'
+        with:
+          name: neisora-2.0.3-rc.5-windows-x64-portable
+          path: distribution/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 14
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: neisora-${{ matrix.platform }}
-          path: neisora-2.0.3-rc.4-windows-x64-portable.zip
+          path: |
+            neisora-2.0.3-rc.5-*.tar.gz
+            neisora-2.0.3-rc.5-*.exe
+            neisora-2.0.3-rc.5-*.AppImage
+            neisora-2.0.3-rc.5-*.dmg
           if-no-files-found: error
           compression-level: 0
           retention-days: 14

@@ -1256,6 +1256,21 @@ impl Api {
         Ok(data)
     }
 
+    /// First page only, never persisted or combined with local playback records.
+    pub async fn recent_music(&self, epoch: u64) -> Result<Feed, String> {
+        if self.session_generation() != epoch || !self.authenticated().await {
+            return Err("Для синхронизации войди в аккаунт.".into());
+        }
+        let data = self
+            .request_for_session("browse", json!({"browseId":"FEmusic_history"}), epoch)
+            .await?;
+        let feed = model::feed(&data, true);
+        if self.session_generation() != epoch || !feed.authenticated {
+            return Err("Сессия изменилась. Повтори запрос.".into());
+        }
+        Ok(feed)
+    }
+
     pub async fn browse(&self, endpoint: Value) -> Result<Feed, String> {
         let payload = endpoint.get("browseEndpoint").cloned().unwrap_or(endpoint);
         if payload.get("browseId").is_none() && payload.get("continuation").is_none() {
