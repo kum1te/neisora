@@ -1,5 +1,11 @@
 .pragma library
 var messages = {
+    "Новая версия":"New version",
+    "Сейчас":"Installed",
+    "Что нового":"What’s new",
+    "Другие действия":"More options",
+    "Устанавливаем…":"Installing…",
+    "Настройки и очередь сохранятся.":"Your settings and queue will be preserved.",
     "Установка содержит ссылки. Обнови приложение вручную.":"This installation contains links. Update it manually.",
     "Установка обновления уже началась":"Update installation has already started.",
     "Ссылки и специальные файлы в обновлении запрещены":"The update contains unsupported links or special files.",

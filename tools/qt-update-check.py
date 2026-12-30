@@ -13,7 +13,7 @@ FIXTURE=r"""
         available:{version:"2.1.0",size:104857600,page:"https://github.com/kum1te/neisora/releases/tag/v2.1.0",
                    notes:"## neisora 2.1.0
 
-Нормализация громкости и совместное прослушивание.
+Демонстрационное описание обновления для проверки интерфейса.
 
 Сохранённая очередь будет доступна после перезапуска."}
     })
@@ -36,7 +36,7 @@ FIXTURE=r"""
             const d=updateDialog.item
             switch(step){
             case 0:
-                window.width=1000;window.height=850
+                window.width=1200;window.height=850
                 backend.command("settings")
                 break
             case 1:
@@ -104,12 +104,13 @@ FIXTURE=r"""
                 window.vm=Qt.binding(()=>Object.assign({},backend.state,{updates:window.updateFixture}))
                 break
             case 17:
-                window.width=1000;window.height=850
+                window.width=1200;window.height=850
                 break
             case 18: {
                 const banner=soundNamed(window.contentItem,"updateBanner")
                 const settings=soundNamed(window.contentItem,"settingsNavigation")
                 soundCheck(banner.visible && banner.y+banner.height<=settings.y,"banner fits above Settings")
+                if(backend.state.captureSoundDir)banner.grabToImage(i=>i.saveToFile(backend.state.captureSoundDir+"/update-banner.png"))
                 banner.forceActiveFocus()
                 soundCheck(banner.activeFocus,"banner keyboard focus")
                 banner.click()
@@ -122,6 +123,28 @@ FIXTURE=r"""
                 break
             case 20:
                 soundCheck(soundNamed(window.contentItem,"updateBanner").visible,"compact update indicator")
+                window.width=420;window.height=440
+                window.showUpdates()
+                break
+            case 21:
+                window.updateFixture=Object.assign({},window.updateFixture,{available:Object.assign({},window.updateFixture.available,{notes:"Длинное описание обновления. ".repeat(120)}),error:""})
+                break
+            case 22: {
+                const install=soundNamed(d.contentItem,"updateInstall")
+                const pos=install.mapToItem(window.contentItem,0,0)
+                soundCheck(d.height<=window.height && pos.y>=0 && pos.y+install.height<=window.height,"long notes preserve visible primary action")
+                soundShot("update-small")
+                soundNamed(d.contentItem,"updateOptions").click()
+                break
+            }
+            case 23:
+                soundCheck(window.contextMenu && window.contextMenu.visible,"update options open")
+                soundCheck(window.contextMenu.count===2,"skip and mute are available")
+                if(backend.state.captureSoundDir)window.contextMenu.contentItem.grabToImage(i=>i.saveToFile(backend.state.captureSoundDir+"/update-options.png"))
+                break
+            case 24:
+                window.contextMenu.close()
+                d.close()
                 console.log("SOUND_DONE")
                 Qt.quit()
             }

@@ -306,32 +306,11 @@ ApplicationWindow {
             id:sidebarBottom
             x:sidebarNav.x;width:sidebarNav.width;spacing:16
             anchors.bottom:parent.bottom;anchors.bottomMargin:sidebar.bottomPadding
-            Button {
-                id:updateBanner
-                objectName:"updateBanner"
+            UpdateBanner {
+                id:updateBanner;objectName:"updateBanner"
                 width:parent.width
-                implicitHeight:window.small ? 38 : 70
-                visible:!!window.vm.updates?.show
-                padding:window.small ? 0 : 11
-                hoverEnabled:true
-                Accessible.name:Theme.t("Доступно обновление")+" "+(window.vm.updates?.available?.version || "")
-                ToolTip.visible:hovered
-                ToolTip.text:Accessible.name
-                contentItem:Row {
-                    spacing:8
-                    IconLabel {
-                        anchors.verticalCenter:parent.verticalCenter
-                        width:20;height:20
-                        icon.source:"qrc:/icons/refresh.svg";icon.width:18;icon.height:18;icon.color:Theme.accent
-                    }
-                    Column {
-                        visible:!window.small
-                        width:parent.width-28;spacing:5
-                        T {width:parent.width;text:window.vm.updates?.stage==="downloading" ? Theme.t("Загрузка обновления") : Theme.t("Доступно обновление");font.pixelSize:11;color:Theme.text}
-                        T {width:parent.width;text:window.vm.updates?.available?.version || "";font.pixelSize:12;color:Theme.accent}
-                    }
-                }
-                background:Rectangle {radius:10;color:Qt.alpha(Theme.accent,updateBanner.hovered ? .13 : .07);border.color:updateBanner.visualFocus ? Theme.accent : Theme.line;border.width:1}
+                compact:window.small
+                model:window.vm.updates || ({})
                 onClicked:window.showUpdates()
             }
             NavItem {
