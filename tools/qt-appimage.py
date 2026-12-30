@@ -27,12 +27,12 @@ def prepare(app, source):
     # helper separate from the player's Qt and FFmpeg dependency tree.
     for name in ('lib', 'qml', 'plugins', 'licenses'):
         shutil.copytree(source / name, app / name)
-    for name in ('BUILD.txt', 'README.txt', 'neisora-qt', 'neisora-login.bin', 'qt.conf'):
+    for name in ('BUILD.txt', 'README.txt', 'neisora-qt', 'neisora-update', 'neisora-install.json', 'neisora-login.bin', 'qt.conf'):
         shutil.copy2(source / name, app)
     # Keep Qt's libxkbcommon-x11 and libxkbcommon from the same build.
     for name in (HOST_LIBRARIES | GIO_HOST_LIBRARIES) - {'libxkbcommon.so.0'}:
         (app / 'lib' / name).unlink(missing_ok=True)
-    for item in [app / 'neisora-qt', *app.rglob('*.so*')]:
+    for item in [app / 'neisora-qt', app / 'neisora-update', *app.rglob('*.so*')]:
         if not item.is_file():
             continue
         with item.open('rb') as f:

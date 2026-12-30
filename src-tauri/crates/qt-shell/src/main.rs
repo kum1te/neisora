@@ -19,6 +19,7 @@ mod queue;
 mod settings;
 mod statistics;
 mod storage;
+mod updates;
 // Qt owns presentation. The existing Rust crates own networking and playback.
 use neisora_core::{
     api::Api,
@@ -127,6 +128,7 @@ impl Catalog {
     }
 }
 struct Backend {
+    updates: Arc<updates::Updates>,
     api: Api,
     player: Arc<Player>,
     owner: Arc<QueueOwner>,
@@ -327,6 +329,10 @@ impl Backend {
         intent: u64,
     ) -> Result<(), String> {
         match action.as_str() {
+            "update-check" | "update-preferences" | "update-dismiss" | "update-cancel"
+            | "update-install" => {
+                return self.update_command(&action, &args).await;
+            }
             "ban-track" | "ban-artist" | "unban-track" | "enable-bans" => {
                 return self.change_bans(&action, &args, intent).await
             }
@@ -412,6 +418,19 @@ impl Backend {
                 self.discord.publish();
                 state(json!({"language":if self.api.english(){"en"}else{"ru"}}));
                 self.settings_state().await?;
+                if let Some(index) = std::env::args().position(|a| a == "--updated") {
+                    if let Some(id) = std::env::args().nth(index + 1) {
+                        if neisora_core::updates::install::acknowledge(
+                            &self.directory,
+                            &id,
+                            env!("CARGO_PKG_VERSION"),
+                        )
+                        .is_ok()
+                        {
+                            state(json!({"notice":"Обновление установлено."}));
+                        }
+                    }
+                }
                 self.initialize_session().await?;
                 if self.migration_warning {
                     state(
@@ -1165,6 +1184,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Некорректный публичный ID".into());
     }
     let this = Arc::new(Backend {
+        updates: updates::Updates::new(directory.clone()),
         bans: Mutex::new(bans::List::load(&directory)?),
         api,
         player: player.clone(),
@@ -1252,6 +1272,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         migration_warning,
     });
     let _ = BACKEND.set(this.clone());
+    this.updates
+        .worker(runtime.handle(), production_profile && !check_package);
     let wallpaper_backend = this.clone();
     runtime.spawn(async move {
         wallpaper_backend.refresh_wallpaper().await;
@@ -1424,6 +1446,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     runtime.block_on(this.discord.shutdown());
     runtime.block_on(player.shutdown());
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    if let Some(pending) = this.updates.take_pending() {
+        pending.launch()?;
+    }
     if result != 0 {
         return Err("Не удалось запустить Qt Quick".into());
     }

@@ -1,0 +1,12 @@
+[package]
+name = "neisora-update"
+version = "2.1.0-alpha.3"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+neisora-core = { path = "../app-core" }
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-winres = "=0.3.6"

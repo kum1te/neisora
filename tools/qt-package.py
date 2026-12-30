@@ -18,7 +18,7 @@ win = system == 'Windows'
 mac = system == 'Darwin'
 suffix = '.exe' if win else ''
 qt = Path(os.environ['QT_ROOT_DIR'])
-tag = 'neisora-2.1.0-alpha.2'
+tag = 'neisora-2.1.0-alpha.3'
 out = root / 'distribution'
 bundle = out / tag
 app = bundle / 'neisora.app'
@@ -26,6 +26,7 @@ contents = app / 'Contents'
 binary = contents / 'MacOS' if mac else bundle
 program = binary / ('neisora.exe' if win else 'neisora-qt')
 helper = binary / ('neisora-login' + suffix)
+updater = binary / ('neisora-update' + suffix)
 
 
 def run(*args, **kwargs):
@@ -42,7 +43,7 @@ def windows():
     run(qt / 'bin/windeployqt.exe', '--release', '--qmldir', qml,
         '--no-translations', '--no-compiler-runtime', program)
     (binary / 'qt.conf').write_text('[Paths]\nPrefix=.\nPlugins=.\nQmlImports=qml\n', encoding='ascii')
-    for required in ('platforms/qwindows.dll', 'Qt6Core.dll', 'Qt6Gui.dll', 'neisora-login.exe'):
+    for required in ('platforms/qwindows.dll', 'Qt6Core.dll', 'Qt6Gui.dll', 'neisora-login.exe', 'neisora-update.exe'):
         if not (binary / required).is_file():
             raise RuntimeError(f'Missing Windows runtime component: {required}')
     vswhere = Path(os.environ['ProgramFiles(x86)']) / 'Microsoft Visual Studio/Installer/vswhere.exe'
@@ -80,14 +81,14 @@ def macos():
         if drivers.exists():
             drivers.rename(hidden)
         try:
-            run(qt / 'bin/macdeployqt', app, f'-qmldir={qml}', f'-executable={helper}',
+            run(qt / 'bin/macdeployqt', app, f'-qmldir={qml}', f'-executable={helper}', f'-executable={updater}',
                 '-no-strip', '-always-overwrite')
         finally:
             if hidden.exists():
                 hidden.rename(drivers)
     frameworks = contents / 'Frameworks'
     # Homebrew dependencies may still reference absolute Cellar paths.
-    pending = [program, helper, *contents.rglob('*.dylib')]
+    pending = [program, helper, updater, *contents.rglob('*.dylib')]
     seen = set()
     while pending:
         lib = pending.pop()
@@ -116,7 +117,7 @@ def macos():
             lib.chmod(0o755)
             run('install_name_tool', *changes, lib)
     for lib in sorted(seen):
-        if lib.suffix == '.dylib' or lib == helper:
+        if lib.suffix == '.dylib' or lib in (helper,updater):
             run('codesign', '--force', '--sign', '-', lib)
     run('codesign', '--force', '--deep', '--sign', '-', app)
     run('codesign', '--verify', '--deep', '--strict', app)
@@ -147,7 +148,7 @@ def linux():
                       r'pipewire-0\.3|pulse|pulsecommon-[0-9.]+|asound|fontconfig|pcre2-8|'
                       r'GL\w*|OpenGL|EGL|vulkan|drm\w*|gbm|wayland-\w+|g(?:lib|io|object|module|thread)-2.0)\.so')
     owners = set()
-    for item in [program, *bundle.rglob('*.so')]:
+    for item in [program, updater, *bundle.rglob('*.so')]:
         for line in output('ldd', item).splitlines():
             match = re.match(r'\s*(\S+) => (/\S+)', line)
             if not match:
@@ -226,6 +227,7 @@ def windows_installer(name):
                 # Simulate the previous Preview layout before reinstalling.
                 (dest / program.name).rename(dest / "neisora-qt.exe")
             run(root / (name + '-setup.exe'), *args, f'/DIR={dest}', timeout=180)
+        assert (dest / updater.name).is_file()
         check_windows_exe(dest / program.name)
         check(dest / program.name)
         run(dest / 'unins000.exe', *args, timeout=120)
@@ -275,6 +277,10 @@ def main():
     release = root / 'target/release'
     shutil.copy2(release / ('neisora-qt' + suffix), program)
     shutil.copy2(release / helper.name, helper)
+    shutil.copy2(release / updater.name, updater)
+    import json
+    kind = 'windows_portable' if win else 'mac_arm' if mac else 'linux_portable'
+    (binary / 'neisora-install.json').write_text(json.dumps(dict(schema=1,package=kind))+'\n',encoding='utf-8')
     if any(hook in program.read_bytes() for hook in (b'presentFixture', b'captureFixture', b'releaseFixtureGraphics')):
         raise RuntimeError('Unexpected fixture hooks')
     notices = bundle / 'licenses'
@@ -284,7 +290,7 @@ def main():
     for path in [root / 'COPYRIGHT', root / 'LICENSE', shell / 'native/fonts/Inter-OFL.txt']:
         shutil.copy2(path, notices)
     host = output('rustc', '-vV').split('host: ')[1].splitlines()[0]
-    for name in ('neisora-qt', 'neisora-login'):
+    for name in ('neisora-qt', 'neisora-login', 'neisora-update'):
         run(sys.executable, 'tools/prepare-notices.py', '--target', host, '--package', name,
             '--output', notices / name)
     shutil.copy2('tools/qt-readme.txt', bundle / 'README.txt')

@@ -1,4 +1,4 @@
-neisora 2.1.0-alpha.2
+neisora 2.1.0-alpha.3
 Close the old player before upgrading. Keep your existing profile.
 Закройте старый плеер перед обновлением. Сохраните прежний профиль.
 
@@ -22,3 +22,10 @@ mpv — https://github.com/mpv-player/mpv
 Windows libmpv — https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261210
 Vulkan Loader — https://github.com/KhronosGroup/Vulkan-Loader
 macOS dependencies — https://formulae.brew.sh/formula/mpv
+
+
+Updates / Обновления
+Checks can run automatically. Download and installation require clicking Update.
+You can postpone, skip a release or disable notifications in Settings.
+Проверки могут выполняться автоматически. Скачивание и установка — по кнопке.
+В настройках можно отложить обновление, пропустить версию и отключить уведомления.

@@ -60,6 +60,7 @@ impl Backend {
         self.audio_busy.store(false, Ordering::Release);
     }
     pub(super) async fn settings_state(&self) -> Result<(), String> {
+        self.updates.publish();
         self.appearance_state().await;
         self.local_status();
         state(json!({"bans":*self.bans.lock().unwrap()}));

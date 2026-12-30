@@ -73,11 +73,11 @@ jobs:
           pkg-config --modversion dav1d mpv
           echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
       - name: Build Qt client and sign-in helper
-        run: cargo build --locked --manifest-path src-tauri/Cargo.toml -p neisora-qt -p neisora-login
+        run: cargo build --locked --manifest-path src-tauri/Cargo.toml -p neisora-qt -p neisora-login -p neisora-update
       - name: Verify executable
         run: ./target/debug/neisora-qt --version
       - name: Test native services and Qt adapter
-        run: cargo test --no-fail-fast --locked --manifest-path src-tauri/Cargo.toml -p neisora-core -p neisora-player -p neisora-qt -p neisora-login -- --test-threads=1
+        run: cargo test --no-fail-fast --locked --manifest-path src-tauri/Cargo.toml -p neisora-core -p neisora-player -p neisora-qt -p neisora-login -p neisora-update -- --test-threads=1
       - name: Test blank-page recovery in WebKitGTK
         if: runner.os == 'Linux'
         run: xvfb-run -a dbus-run-session -- cargo test --locked --manifest-path src-tauri/Cargo.toml -p neisora-login blank_document_recovers -- --ignored --test-threads=1
@@ -86,19 +86,21 @@ jobs:
         run: |
           python3 tools/qt-exit-check.py target/debug/neisora-qt
           python3 tools/qt-sound-check.py target/debug/neisora-qt
+          python3 tools/qt-update-check.py target/debug/neisora-qt
+          python3 tools/update-https-check.py
       - name: Build optimized release binaries
-        run: cargo build --release --locked --features neisora-qt/stable --manifest-path src-tauri/Cargo.toml -p neisora-qt -p neisora-login
+        run: cargo build --release --locked --features neisora-qt/stable --manifest-path src-tauri/Cargo.toml -p neisora-qt -p neisora-login -p neisora-update
       - name: Deploy runtime and check packaged startup
         run: python tools/qt-package.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: neisora-${{ matrix.platform }}
           path: |
-            neisora-2.1.0-alpha.2-*.tar.gz
-            neisora-2.1.0-alpha.2-*.exe
-            neisora-2.1.0-alpha.2-*.zip
-            neisora-2.1.0-alpha.2-*.AppImage
-            neisora-2.1.0-alpha.2-*.dmg
+            neisora-2.1.0-alpha.3-*.tar.gz
+            neisora-2.1.0-alpha.3-*.exe
+            neisora-2.1.0-alpha.3-*.zip
+            neisora-2.1.0-alpha.3-*.AppImage
+            neisora-2.1.0-alpha.3-*.dmg
           if-no-files-found: error
           compression-level: 0
           retention-days: 14

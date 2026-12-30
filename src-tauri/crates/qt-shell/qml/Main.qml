@@ -89,7 +89,7 @@ ApplicationWindow {
     property var sections: backend.sections
     property string page: "home"
     property string heading: Theme.t("Для тебя")
-    property bool modalOpen: statsDialog.showing || equalizer.showing || playlistDialog.showing || shareDialog.showing || contentsDialog.showing || sleepDialog.showing || folderDialog.visible || expandedView.modalOpen || (settingsPage && settingsPage.modalOpen) || false
+    property bool modalOpen: statsDialog.showing || updateDialog.showing || equalizer.showing || playlistDialog.showing || shareDialog.showing || contentsDialog.showing || sleepDialog.showing || folderDialog.visible || expandedView.modalOpen || (settingsPage && settingsPage.modalOpen) || false
     function hasInputFocus(item) {
         for(let focused=item;focused;focused=focused.parent) {
             if(focused instanceof TextInput || focused instanceof TextEdit || focused instanceof ControlsTemplate.AbstractButton || focused instanceof ControlsTemplate.ComboBox || focused instanceof ControlsTemplate.Slider || focused instanceof ControlsTemplate.SpinBox)return true
@@ -306,6 +306,34 @@ ApplicationWindow {
             id:sidebarBottom
             x:sidebarNav.x;width:sidebarNav.width;spacing:16
             anchors.bottom:parent.bottom;anchors.bottomMargin:sidebar.bottomPadding
+            Button {
+                id:updateBanner
+                objectName:"updateBanner"
+                width:parent.width
+                implicitHeight:window.small ? 38 : 70
+                visible:!!window.vm.updates?.show
+                padding:window.small ? 0 : 11
+                hoverEnabled:true
+                Accessible.name:Theme.t("Доступно обновление")+" "+(window.vm.updates?.available?.version || "")
+                ToolTip.visible:hovered
+                ToolTip.text:Accessible.name
+                contentItem:Row {
+                    spacing:8
+                    IconLabel {
+                        anchors.verticalCenter:parent.verticalCenter
+                        width:20;height:20
+                        icon.source:"qrc:/icons/refresh.svg";icon.width:18;icon.height:18;icon.color:Theme.accent
+                    }
+                    Column {
+                        visible:!window.small
+                        width:parent.width-28;spacing:5
+                        T {width:parent.width;text:window.vm.updates?.stage==="downloading" ? Theme.t("Загрузка обновления") : Theme.t("Доступно обновление");font.pixelSize:11;color:Theme.text}
+                        T {width:parent.width;text:window.vm.updates?.available?.version || "";font.pixelSize:12;color:Theme.accent}
+                    }
+                }
+                background:Rectangle {radius:10;color:Qt.alpha(Theme.accent,updateBanner.hovered ? .13 : .07);border.color:updateBanner.visualFocus ? Theme.accent : Theme.line;border.width:1}
+                onClicked:window.showUpdates()
+            }
             NavItem {
                 objectName:"settingsNavigation";text:Theme.t("Настройки");glyph:"settings"
                 selected:window.settingsOpen
@@ -537,6 +565,7 @@ ApplicationWindow {
     ExpandedPlayer {id:expandedView;anchors.fill:parent;visible:window.expanded;app:window;z:3}
     }
     WindowResizeEdges {anchors.fill:parent;window:window;z:20;enabled:!window.modalOpen}
+    function showUpdates(){updateDialog.open()}
     function openEqualizer(){if(vm.eqProfiles)equalizer.open()}
     component DialogHost: Loader {
         id:dialogHost
@@ -553,6 +582,7 @@ ApplicationWindow {
         }
         function close(){if(item)item.close()}
     }
+    DialogHost {id:updateDialog;sourceComponent:UpdateDialog {parent:window.contentItem}}
     DialogHost {id:equalizer;sourceComponent:EqualizerDialog {parent:window.contentItem}}
     DialogHost {id:statsDialog;sourceComponent:StatisticsDialog {parent:window.contentItem}}
     DialogHost {id:shareDialog;sourceComponent:ShareDialog {parent:window.contentItem;app:window}}

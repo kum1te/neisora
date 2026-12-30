@@ -270,6 +270,15 @@ ScrollView {
             }
         }
         Section {
+            heading:Theme.t("Обновления");glyph:"refresh"
+            description:Theme.t("Установка начинается только с твоего согласия.")
+            UpdatesPane {
+                objectName:"updatesPane"
+                Layout.fillWidth:true
+                onShowDetails:page.app.showUpdates()
+            }
+        }
+        Section {
             objectName:"diagnosticsSection";heading: Theme.t("Диагностика");glyph:"activity"; description: Theme.t("Поможет разобраться, почему музыка не запускается или прерывается.")
             T {Layout.fillWidth:true;visible:!!page.vm.diagnostics;text:page.diagnosticSummary;font.pixelSize:12;wrapMode:Text.WordWrap;elide:Text.ElideNone;cssLineHeight:1.8}
             T { Layout.fillWidth:true; text:Theme.t("Состояние приложения и до 256 последних событий. Без названий треков, истории, cookies, адресов потоков и путей к файлам. Ничего не отправляется автоматически."); font.pixelSize:12;wrapMode:Text.WordWrap;elide:Text.ElideNone;cssLineHeight:1.8;color:Theme.muted }

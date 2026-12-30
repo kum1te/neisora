@@ -1,14 +1,20 @@
 //! Release discovery has its own credential-free HTTP client.
 //! Discovering a release never downloads or starts an executable.
+pub mod download;
+pub mod install;
+pub mod signed;
+
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 const RELEASES: &str = "https://api.github.com/repos/kum1te/neisora/releases?per_page=30";
+const LATEST: &str = "https://api.github.com/repos/kum1te/neisora/releases/latest";
 const RELEASE_PREFIX: &str = "https://github.com/kum1te/neisora/releases/";
 const MAX_RELEASES_BYTES: usize = 2 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Package {
     WindowsInstaller,
     WindowsPortable,
@@ -44,7 +50,8 @@ struct Release {
     body: Option<String>,
     assets: Vec<Asset>,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Available {
     pub version: String,
     pub page: String,
@@ -137,14 +144,73 @@ pub async fn check(
         .build()
         .map_err(|_| "Не удалось проверить обновления")?;
     let response = client
-        .get(RELEASES)
+        .get(if previews { RELEASES } else { LATEST })
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
         .await
         .map_err(|_| "Не удалось проверить обновления")?;
-    let data: Vec<Release> = crate::network::json(response, MAX_RELEASES_BYTES).await?;
+    let data: Vec<Release> = if previews {
+        crate::network::json(response, MAX_RELEASES_BYTES).await?
+    } else {
+        vec![crate::network::json(response, MAX_RELEASES_BYTES).await?]
+    };
     select(data, current, package, previews).map_err(str::to_owned)
+}
+
+/// Cached release metadata is revalidated before presentation. Installation
+/// still requires a fresh publisher signature and the signed artifact digest.
+pub fn cached(
+    directory: &std::path::Path,
+    current: &str,
+    package: Package,
+    previews: bool,
+) -> Option<Available> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(directory.join("update-candidate.json"))
+        .ok()?
+        .take(128 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > 128 * 1024 {
+        return None;
+    }
+    let a: Available = serde_json::from_slice(&bytes).ok()?;
+    let version = Version::parse(&a.version).ok()?;
+    let release = Release {
+        tag_name: format!("v{}", a.version),
+        draft: false,
+        prerelease: !version.pre.is_empty(),
+        html_url: a.page,
+        body: Some(a.notes),
+        assets: vec![Asset {
+            name: a.filename,
+            browser_download_url: a.url,
+            size: a.size,
+            digest: Some(format!("sha256:{}", a.sha256)),
+        }],
+    };
+    select(vec![release], current, package, previews)
+        .ok()
+        .flatten()
+}
+pub fn save_cached(
+    directory: &std::path::Path,
+    candidate: Option<&Available>,
+) -> Result<(), String> {
+    let file = directory.join("update-candidate.json");
+    match candidate {
+        Some(a) => crate::api::private_write(
+            &file,
+            &serde_json::to_vec(a).map_err(|_| "Не удалось сохранить обновление")?,
+        ),
+        None => match std::fs::remove_file(file) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("Не удалось сохранить настройки обновлений".into()),
+        },
+    }
 }
 
 /// User decisions survive restarts. A manual check bypasses the daily schedule,
@@ -235,6 +301,22 @@ mod tests {
             previews,
         )
         .map_err(str::to_owned)
+    }
+    #[test]
+    fn cached_release_is_validated_against_platform_channel_and_current_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = choose(vec![fixture("2.1.0")], "2.0.3", false)
+            .unwrap()
+            .unwrap();
+        save_cached(dir.path(), Some(&a)).unwrap();
+        assert!(cached(dir.path(), "2.0.3", Package::LinuxAppImage, false).is_some());
+        assert!(cached(dir.path(), "2.1.0", Package::LinuxAppImage, false).is_none());
+        assert!(cached(dir.path(), "2.0.3", Package::WindowsPortable, false).is_none());
+        let mut bad = a;
+        bad.url = "https://example.org/program".into();
+        save_cached(dir.path(), Some(&bad)).unwrap();
+        assert!(cached(dir.path(), "2.0.3", Package::LinuxAppImage, false).is_none());
+        save_cached(dir.path(), None).unwrap();
     }
     #[test]
     fn decisions_survive_restart_and_manual_checks_ignore_daily_schedule() {

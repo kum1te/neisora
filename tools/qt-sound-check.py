@@ -139,7 +139,7 @@ FIXTURE = r"""
 """
 
 
-def run(binary, captures=None):
+def run(binary, captures=None, fixture=FIXTURE):
     with tempfile.TemporaryDirectory(prefix="neisora-sound-") as tmp:
         root = Path(tmp)
         runtime = root / "run"
@@ -149,7 +149,7 @@ def run(binary, captures=None):
         main = qml / "Main.qml"
         code = main.read_text().rstrip()
         assert code.endswith("}")
-        fixture = FIXTURE
+        fixture = str(fixture)
         if captures:
             # Inject a local test-only path, without adding IPC capabilities.
             import json

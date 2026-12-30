@@ -6,6 +6,19 @@ use serde_json::Value;
 #[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
 enum Command {
     Initialize,
+    UpdateCheck,
+    UpdateCancel,
+    UpdatePreferences {
+        automatic: bool,
+        notifications: bool,
+        previews: bool,
+    },
+    UpdateDismiss {
+        operation: String,
+    },
+    UpdateInstall {
+        version: String,
+    },
     BanArtist {
         key: String,
         artist: String,
@@ -279,6 +292,10 @@ pub(super) fn parse(raw: &[u8]) -> Option<(String, Value, Option<u64>)> {
     }
     let bounded = |s: &str, max| s.len() <= max && !s.chars().any(|c| c == '\0');
     let valid = match command {
+        Command::UpdateDismiss { operation } => {
+            matches!(operation.as_str(), "later" | "skip" | "mute")
+        }
+        Command::UpdateInstall { version } => bounded(&version, 128) && !version.is_empty(),
         Command::Discord { id, enabled, local } => {
             super::discord::Config { id, enabled, local }.valid()
         }
