@@ -96,16 +96,33 @@ with tempfile.TemporaryDirectory(prefix="neisora-update-contract-") as tmp:
         assert signing.returncode==0,signing.stderr.decode()
         if mode=="corrupt":
             with package.open("ab") as file:file.write(b"changed")
-        parent=subprocess.Popen(["/bin/true"])
-        parent.wait()  # A known exited parent. No unrelated process is touched.
+        parent=subprocess.Popen(["/bin/sleep","30"] if mode=="qt" else ["/bin/true"])
+        if mode!="qt":parent.wait()  # No unrelated process is touched.
         job=dict(schema=1,target=dict(package="linux_portable",path=str(target)),
                  available=dict(version=version,page=f"https://github.com/kum1te/neisora/releases/tag/v{version}",
                                 notes="",filename=filename,url=f"https://github.com/kum1te/neisora/releases/download/v{version}/{filename}",
                                 size=size,sha256=digest),parent=parent.pid)
         write(directory/"job.json",json.dumps(job))
         try:
-            result=subprocess.run([args.helper,"--job",directory/"job.json"],env=env,
-                                  capture_output=True,timeout=60)
+            if mode=="qt":
+                installer=subprocess.Popen([args.helper,"--job",directory/"job.json"],env=env,
+                                           stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+                try:
+                    deadline=time.monotonic()+15
+                    while not (directory/"helper-ready").exists() and time.monotonic()<deadline:
+                        time.sleep(.025)
+                    assert (directory/"helper-ready").exists(),"helper did not acquire the update guard"
+                    manual=subprocess.run([args.player,"--production-profile"],env=env,capture_output=True,timeout=5)
+                    assert manual.returncode==0 and not (directory/"ready").exists(),"manual launch interrupted installation"
+                    parent.terminate();parent.wait()
+                    output,errors=installer.communicate(timeout=60)
+                    result=subprocess.CompletedProcess(installer.args,installer.returncode,output,errors)
+                finally:
+                    if parent.poll() is None:parent.terminate();parent.wait()
+                    if installer.poll() is None:installer.kill();installer.wait()
+            else:
+                result=subprocess.run([args.helper,"--job",directory/"job.json"],env=env,
+                                      capture_output=True,timeout=60)
             state=json.loads((profile/"update-result.json").read_text())["state"]
             if mode in ["success","qt"]:
                 assert result.returncode==0 and state=="updated",(mode,result.stderr,state)

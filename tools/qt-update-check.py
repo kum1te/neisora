@@ -99,6 +99,29 @@ FIXTURE=r"""
                 break
             case 16:
                 soundCheck(!soundNamed(d.contentItem,"updateInstall").enabled,"install is not repeatable")
+                d.close()
+                window.updateFixture=Object.assign({},window.updateFixture,{stage:"available",error:""})
+                window.vm=Qt.binding(()=>Object.assign({},backend.state,{updates:window.updateFixture}))
+                break
+            case 17:
+                window.width=1000;window.height=850
+                break
+            case 18: {
+                const banner=soundNamed(window.contentItem,"updateBanner")
+                const settings=soundNamed(window.contentItem,"settingsNavigation")
+                soundCheck(banner.visible && banner.y+banner.height<=settings.y,"banner fits above Settings")
+                banner.forceActiveFocus()
+                soundCheck(banner.activeFocus,"banner keyboard focus")
+                banner.click()
+                break
+            }
+            case 19:
+                soundCheck(d.visible,"banner opens update details")
+                d.close()
+                window.width=440;window.height=710
+                break
+            case 20:
+                soundCheck(soundNamed(window.contentItem,"updateBanner").visible,"compact update indicator")
                 console.log("SOUND_DONE")
                 Qt.quit()
             }

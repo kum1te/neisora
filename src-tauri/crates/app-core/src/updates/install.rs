@@ -108,6 +108,39 @@ fn safe_id(id: &str) -> bool {
         && (8..=96).contains(&id.len())
         && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
+fn update_guard(profile: &Path) -> Result<std::fs::File, String> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(profile.join("update.guard"))
+        .map_err(|_| "Не удалось проверить состояние установки".to_owned())
+}
+/// Keep a normal second launch out while files are being replaced. The new
+/// version may start only with its matching handoff ID and installation path.
+pub fn may_start(profile: &Path, updated: Option<&str>, version: &str) -> Result<bool, String> {
+    let guard = update_guard(profile)?;
+    match guard.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let Some(id) = updated.filter(|id| safe_id(id)) else {
+                return Ok(false);
+            };
+            let directory = profile.join("updates").join(id);
+            if !directory.join("executed").is_file() {
+                return Ok(false);
+            }
+            let job: Job = serde_json::from_slice(&read(&directory.join("job.json"), 16384)?)
+                .map_err(|_| "Некорректное задание обновления")?;
+            Ok(job.available.version == version
+                && detect().is_some_and(|target| {
+                    target.package == job.target.package && target.path == job.target.path
+                }))
+        }
+        Err(_) => Err("Не удалось проверить состояние установки".into()),
+    }
+}
 pub fn acknowledge(profile: &Path, id: &str, current: &str) -> Result<(), String> {
     if !safe_id(id) {
         return Err("Некорректное подтверждение обновления".into());
@@ -193,9 +226,23 @@ impl Pending {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
-        command
+        let mut child = command
             .spawn()
             .map_err(|_| "Не удалось запустить помощник обновления")?;
+        let started = Instant::now();
+        loop {
+            if self.directory.path().join("helper-ready").is_file() {
+                break;
+            }
+            if child.try_wait().ok().flatten().is_some()
+                || started.elapsed() > Duration::from_secs(8)
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Не удалось запустить помощник обновления".into());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
         let _ = self.directory.keep();
         Ok(())
     }
@@ -268,7 +315,8 @@ fn unpack(package: &Path, target: &Path, root: &str, zip: bool) -> Result<(), St
             let mut entry = archive
                 .by_index(i)
                 .map_err(|_| "Некорректный архив обновления")?;
-            let relative = archive_path(Path::new(entry.name()), root)?;
+            let name = entry.name().map_err(|_| "Некорректный путь обновления")?;
+            let relative = archive_path(Path::new(name.as_ref()), root)?;
             if relative.as_os_str().is_empty() {
                 continue;
             }
@@ -576,6 +624,15 @@ pub fn run(job_path: &Path) -> Result<(), String> {
     {
         return Err("Пакет обновления не подходит этой установке".into());
     }
+    let profile = directory
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("Некорректный профиль обновления")?;
+    let update_guard = update_guard(profile)?;
+    update_guard
+        .try_lock()
+        .map_err(|_| "Обновление уже выполняется")?;
+    crate::api::private_write(&directory.join("helper-ready"), b"ready")?;
     // Prevent a second helper from applying the same job.
     let _lock = std::fs::OpenOptions::new()
         .write(true)
@@ -715,6 +772,7 @@ pub fn run(job_path: &Path) -> Result<(), String> {
             .unwrap()
             .as_bytes(),
     )?;
+    drop(update_guard);
     if !result {
         let _ = Command::new(launcher(target))
             .stdin(Stdio::null())
@@ -739,6 +797,7 @@ pub fn report_failure(job_path: &Path) {
         );
         if let Ok(bytes) = read(job_path, 16384) {
             if let Ok(job) = serde_json::from_slice::<Job>(&bytes) {
+                let _ = wait_parent(job.parent);
                 let target = &job.target;
                 let marker = if target.package == Package::MacArm {
                     target.path.join("Contents/MacOS/neisora-install.json")
@@ -771,6 +830,43 @@ pub fn report_failure(job_path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ordinary_start_is_blocked_while_an_update_owns_the_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(may_start(dir.path(), None, "2.1.0").unwrap());
+        let guard = update_guard(dir.path()).unwrap();
+        guard.try_lock().unwrap();
+        assert!(!may_start(dir.path(), None, "2.1.0").unwrap());
+        assert!(!may_start(dir.path(), Some("../bad"), "2.1.0").unwrap());
+        drop(guard);
+        assert!(may_start(dir.path(), None, "2.1.0").unwrap());
+    }
+    #[test]
+    fn windows_zip_extracts_files_and_rejects_symbolic_links() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("package.zip");
+        let target = temp.path().join("decoded");
+        std::fs::create_dir(&target).unwrap();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file("neisora-2.1.0/Тест/file.txt", options)
+            .unwrap();
+        zip.write_all(b"synthetic update").unwrap();
+        std::fs::write(&package, zip.finish().unwrap().into_inner()).unwrap();
+        unpack(&package, &target, "neisora-2.1.0", true).unwrap();
+        assert_eq!(
+            std::fs::read(target.join("Тест/file.txt")).unwrap(),
+            b"synthetic update"
+        );
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.add_symlink("neisora-2.1.0/link", "../../outside", options)
+            .unwrap();
+        std::fs::write(&package, zip.finish().unwrap().into_inner()).unwrap();
+        assert!(unpack(&package, &target, "neisora-2.1.0", true).is_err());
+        assert!(!temp.path().join("outside").exists());
+    }
     #[test]
     fn rejects_paths_and_preserves_a_working_install_on_failed_start() {
         assert!(archive_path(Path::new("other/a"), "neisora-2.1.0").is_err());

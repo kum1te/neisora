@@ -1108,6 +1108,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
     std::fs::create_dir_all(&directory)?;
     neisora_core::platform::private_directory(&directory)?;
+    let updated = args
+        .iter()
+        .position(|a| a == "--updated")
+        .and_then(|i| args.get(i + 1));
+    if !neisora_core::updates::install::may_start(
+        &directory,
+        updated.map(String::as_str),
+        env!("CARGO_PKG_VERSION"),
+    )? {
+        return Ok(());
+    }
     #[cfg(unix)]
     let Some(mut instance) = neisora_core::platform::ProfileInstance::acquire(&directory)?
     else {
@@ -1447,7 +1458,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     runtime.block_on(player.shutdown());
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
     if let Some(pending) = this.updates.take_pending() {
-        pending.launch()?;
+        if let Err(error) = pending.launch() {
+            let _ = neisora_core::api::private_write(
+                &this.directory.join("update-result.json"),
+                br#"{"state":"failed"}"#,
+            );
+            drop(instance);
+            if let Ok(executable) = std::env::current_exe() {
+                let _ = std::process::Command::new(executable).spawn();
+            }
+            return Err(error.into());
+        }
     }
     if result != 0 {
         return Err("Не удалось запустить Qt Quick".into());
