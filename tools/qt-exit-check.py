@@ -110,6 +110,44 @@ LAYOUT = """
 """
 
 
+NORMALIZATION = """
+    Timer {
+        interval:120;running:true;repeat:true
+        property int phase:0
+        property int ticks:0
+        property real initialVolume:0
+        onTriggered:{
+            if(++ticks>85){Qt.quit();return}
+            switch(phase){
+            case 0: backend.command("settings");break
+            case 1:
+                if(!vm.eqProfiles)return
+                if(vm.eqProfiles.slots[0].normalize){Qt.quit();return}
+                window.openEqualizer()
+                backend.command("smoke-play")
+                break
+            case 2:
+                if(!vm.active || vm.position<0.25)return
+                initialVolume=vm.volume
+                equalizer.item.update(e=>e.normalize=true)
+                break
+            case 3:
+                if(!vm.eqProfiles.slots[0].normalize || !vm.active || vm.position<1.0)return
+                if(vm.eqError || initialVolume!==vm.volume){Qt.quit();return}
+                equalizer.item.update(e=>e.normalize=false)
+                break
+            case 4:
+                if(vm.eqProfiles.slots[0].normalize || !vm.active || vm.position<1.5)return
+                if(!vm.eqError && initialVolume===vm.volume)console.log("NEISORA_NORMALIZATION_DONE")
+                Qt.quit()
+            }
+            phase++
+        }
+    }
+}
+"""
+
+
 # The smoke queue has three intentional occurrences of the same synthetic WAV.
 # Run before the built-in capture sequence and with external connections disabled.
 BLOCKING = """
@@ -211,6 +249,11 @@ def run(binary, root):
                     b'items in the process of being created', b'objects in the process of being created'):
         assert failure not in layout.stderr, layout.stderr[-1200:]
     print('Layout, search and sleep dialog checks passed')
+    main.write_text(template[:-1] + NORMALIZATION)
+    normalization = subprocess.run([*cmd, '--capture-dir', root / 'captures'], env=isolated,
+                                   capture_output=True, timeout=14)
+    assert normalization.returncode == 0 and b'NEISORA_NORMALIZATION_DONE' in normalization.stderr, normalization.stderr[-1200:]
+    print('Live normalization toggle and volume preservation passed')
     downloads = root / 'Downloads'
     downloads.mkdir(exist_ok=True)
     (root / 'config/user-dirs.dirs').write_text('XDG_DOWNLOAD_DIR="$HOME/Downloads"\n')

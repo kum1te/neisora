@@ -27,3 +27,5 @@ pub mod sharing;
 #[cfg(target_os = "linux")]
 pub mod ui_migration;
 pub mod wallpaper;
+
+pub mod updates;

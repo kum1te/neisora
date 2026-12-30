@@ -191,7 +191,7 @@ ScrollView {
         Section {
             heading:Theme.t("Аудиовыход");description:Theme.t("Куда воспроизводить музыку.");glyph:"headphones"
             AudioOutputsPane {Layout.fillWidth:true}
-            UiButton {objectName:"equalizerButton";text:Theme.t("Эквалайзер");enabled:!!page.vm.eqProfiles;onClicked:page.app.openEqualizer()}
+            UiButton {objectName:"equalizerButton";text:Theme.t("Настроить звук");enabled:!!page.vm.eqProfiles;onClicked:page.app.openEqualizer()}
         }
         Section {
             heading:Theme.t("Локальная музыка");description:Theme.t("Твои файлы — на своих местах. Папки сканируются вместе с подпапками.");glyph:"folder-open"

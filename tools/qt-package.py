@@ -18,7 +18,7 @@ win = system == 'Windows'
 mac = system == 'Darwin'
 suffix = '.exe' if win else ''
 qt = Path(os.environ['QT_ROOT_DIR'])
-tag = 'neisora-2.0.3'
+tag = 'neisora-2.1.0-alpha.2'
 out = root / 'distribution'
 bundle = out / tag
 app = bundle / 'neisora.app'
@@ -71,7 +71,7 @@ def macos():
         plistlib.dump(dict(CFBundleName='neisora', CFBundleDisplayName='neisora',
             CFBundleIconFile='neisora.icns', CFBundleExecutable=program.name, CFBundleIdentifier='local.kumite.vesper',
             CFBundlePackageType='APPL', CFBundleVersion=os.environ['GITHUB_RUN_NUMBER'],
-            CFBundleShortVersionString="2.0.3", NSHighResolutionCapable=True), f)
+            CFBundleShortVersionString="2.1.0", NSHighResolutionCapable=True), f)
     # QtQuick can pull in QtSql. neisora uses bundled SQLite via Rust and
     # does not need the commercial Mimer, ODBC or PostgreSQL client drivers.
     drivers = qt / 'plugins/sqldrivers'
@@ -198,7 +198,7 @@ def check_windows_exe(path):
         'if ($v.OriginalFilename -cne "neisora.exe" -or $v.ProductName -cne "neisora" '
         '-or "$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart)" -ne $env:NEISORA_VERSION) '
         '{ throw "Unexpected neisora Windows version resources: $v" }',
-        env=dict(os.environ, NEISORA_EXE=str(path), NEISORA_VERSION=tag.removeprefix('neisora-')))
+        env=dict(os.environ, NEISORA_EXE=str(path), NEISORA_VERSION=tag.removeprefix('neisora-').split('-')[0]))
     # Read the actual PE resources. ExtractAssociatedIcon can return a generic icon.
     import ctypes
     user = ctypes.WinDLL('user32')

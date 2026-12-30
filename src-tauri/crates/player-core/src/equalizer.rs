@@ -22,16 +22,44 @@ struct Band {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Equalizer {
+    #[serde(default)]
+    normalize: bool,
+    #[serde(default = "default_bounded")]
+    bounded: bool,
+    #[serde(default = "default_gain")]
+    max_gain: u8,
+    #[serde(default = "default_target")]
+    target_lufs: i8,
+    #[serde(default = "default_peak")]
+    peak_dbtp: i8,
     enabled: bool,
     preamp: f64,
     limiter: bool,
     bands: [Band; 8],
 }
 
+fn default_bounded() -> bool {
+    true
+}
+fn default_gain() -> u8 {
+    12
+}
+fn default_target() -> i8 {
+    -14
+}
+fn default_peak() -> i8 {
+    -1
+}
+
 impl Default for Equalizer {
     fn default() -> Self {
         Self {
             enabled: false,
+            normalize: false,
+            bounded: true,
+            max_gain: 12,
+            target_lufs: default_target(),
+            peak_dbtp: default_peak(),
             preamp: 0.,
             limiter: true,
             bands: [60, 125, 250, 500, 1000, 2500, 6000, 12000].map(|hz| Band {
@@ -51,7 +79,10 @@ impl Default for Equalizer {
 
 impl Equalizer {
     pub fn validate(&self) -> Result<(), String> {
-        if !(-24.0..=12.0).contains(&self.preamp)
+        if self.max_gain > 12
+            || !(-24..=-10).contains(&self.target_lufs)
+            || !(-6..=-1).contains(&self.peak_dbtp)
+            || !(-24.0..=12.0).contains(&self.preamp)
             || self.bands.iter().any(|b| {
                 !(20..=20000).contains(&b.hz)
                     || !(-18.0..=18.0).contains(&b.gain)
@@ -84,6 +115,21 @@ impl Equalizer {
             }
             filters.push(format!("@eq:lavfi=[{}]", chain.join(",")));
         }
+        // Measure the processed signal, including any EQ boost. Keep the
+        // dynamic processor independent of EQ bypass and the user's volume.
+        if self.normalize {
+            if self.bounded {
+                let max = 10_f64.powf(self.max_gain as f64 / 20.);
+                let rms = 10_f64.powf(self.target_lufs as f64 / 20.);
+                let peak = 10_f64.powf(self.peak_dbtp as f64 / 20.);
+                filters.push(format!("@normalize:lavfi=[dynaudnorm=f=250:g=15:m={max:.6}:r={rms:.6}:p={peak:.6}:n=true:t=0.001,alimiter=limit={peak:.6}:level=0:latency=1]"));
+            } else {
+                filters.push(format!(
+                    "@normalize:lavfi=[loudnorm=I={}:TP={}:LRA=20:linear=false,aresample=48000]",
+                    self.target_lufs, self.peak_dbtp
+                ));
+            }
+        }
         if meter {
             filters.push(crate::visualizer::FILTER.into());
         }
@@ -94,6 +140,45 @@ impl Equalizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn normalization_survives_eq_bypass_and_legacy_profiles() {
+        let mut old = serde_json::to_value(Equalizer::default()).unwrap();
+        for field in [
+            "normalize",
+            "bounded",
+            "max_gain",
+            "target_lufs",
+            "peak_dbtp",
+        ] {
+            old.as_object_mut().unwrap().remove(field);
+        }
+        let mut eq: Equalizer = serde_json::from_value(old).unwrap();
+        assert_eq!(eq.filters(false).unwrap(), "");
+        eq.normalize = true;
+        eq.bounded = false;
+        let filter = eq.filters(false).unwrap();
+        assert!(filter.starts_with("@normalize:lavfi=[loudnorm=I=-14:TP=-1:"));
+        eq.enabled = true;
+        let graph = eq.filters(true).unwrap();
+        assert!(graph.find("alimiter").unwrap() < graph.find("@normalize").unwrap());
+        assert!(graph.ends_with(crate::visualizer::FILTER));
+        eq.target_lufs = -9;
+        assert!(eq.filters(false).is_err());
+        eq.target_lufs = -18;
+        eq.peak_dbtp = 1;
+        assert!(eq.filters(false).is_err());
+    }
+    #[test]
+    fn bounded_gain_is_validated_and_stereo_coupled() {
+        let mut eq = Equalizer::default();
+        eq.normalize = true;
+        assert!(eq.filters(false).unwrap().contains("m=3.981072"));
+        assert!(eq.filters(false).unwrap().contains("n=true:t=0.001"));
+        eq.max_gain = 0;
+        assert!(eq.filters(false).unwrap().contains("m=1.000000"));
+        eq.max_gain = 13;
+        assert!(eq.filters(false).is_err());
+    }
     #[test]
     fn bypass_preserves_meter_and_removes_limiter() {
         let mut eq = Equalizer::default();

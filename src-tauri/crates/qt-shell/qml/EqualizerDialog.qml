@@ -2,16 +2,26 @@ import Neisora 1.0
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Controls.impl
 
 UiDialog {
     id: dialog
-    maximumWidth: 720
+    maximumWidth: 680
     initialFocusItem: closeButton
     property var profiles: null
     property int selected: 0
     readonly property var bank:backend.state.eqBank || ({names:[],selected:"",device:"",revision:"0"})
     readonly property string revision:bank.revision
+    property int page:0
+    property bool eqDetails:false
+    property bool normDetails:false
     property bool managing:false
+    function switchPage(index){
+        if(page===index)return
+        if(flush.running)save()
+        page=index
+        scroll.contentY=0
+    }
     property bool confirming:false
     readonly property string outputName:{
         if(!bank.device)return ""
@@ -41,6 +51,8 @@ UiDialog {
     onAboutToShow: {
         profiles = JSON.parse(JSON.stringify(backend.state.eqProfiles))
         managing=false
+        eqDetails=false
+        normDetails=false
         confirming=false
         profileName.clear()
         scroll.contentY = 0
@@ -101,14 +113,15 @@ UiDialog {
         required property real high
         required property int digits
         property bool logarithmic:false
-        readonly property real current:!dialog.eq ? 0 : field==="preamp" ? dialog.eq.preamp : dialog.band[field]
+        readonly property bool globalField:["preamp","target_lufs","peak_dbtp","max_gain"].includes(field)
+        readonly property real current:!dialog.eq ? 0 : globalField ? dialog.eq[field] : dialog.band[field]
         readonly property string display:current.toFixed(digits)
         Layout.fillWidth:true;Layout.minimumWidth:0;Layout.preferredWidth:140
         spacing:5
         function apply(v,live) {
             if(!Number.isFinite(v)) return
             const n=Number(Math.max(low,Math.min(high,v)).toFixed(digits))
-            dialog.update((e,b)=>{if(field==="preamp")e.preamp=n;else b[field]=n},live)
+            dialog.update((e,b)=>{if(globalField)e[field]=n;else b[field]=n},live)
         }
         RowLayout {
             Layout.fillWidth:true
@@ -134,125 +147,101 @@ UiDialog {
             to:param.logarithmic ? Math.log(param.high) : param.high
             modelValue:param.logarithmic ? Math.log(Math.max(param.low,param.current)) : param.current
             stepSize:param.logarithmic ? .001 : Math.pow(10,-param.digits)
-            liveEdits:true
+            liveEdits:!param.globalField || param.field==="preamp"
             onEdited:v=>param.apply(param.logarithmic ? Math.exp(v) : v,true)
             onCommitted:v=>param.apply(param.logarithmic ? Math.exp(v) : v,false)
         }
+    }
+    component Fold:Button {
+        id:fold
+        property bool expanded:false
+        Layout.fillWidth:true
+        implicitHeight:42
+        padding:0
+        hoverEnabled:true
+        contentItem:RowLayout {
+            T {Layout.fillWidth:true;text:fold.text;color:fold.hovered ? Theme.accent : Theme.muted;font.pixelSize:12}
+            IconLabel {rotation:fold.expanded ? -90 : 90;icon.source:"qrc:/icons/chevron-right.svg";icon.width:15;icon.height:15;icon.color:Theme.muted}
+        }
+        background:Rectangle {color:"transparent";radius:6;border.width:fold.visualFocus ? 2 : 0;border.color:Theme.accent}
     }
     contentItem:DialogScroll {
         id:scroll
         implicitHeight:Math.min(form.implicitHeight+contentPadding*2,dialog.maximumContentHeight)
         contentHeight:form.implicitHeight+contentPadding*2
         ColumnLayout {
-            id:form;width:scroll.availableContentWidth;spacing:16
+            id:form;width:scroll.availableContentWidth;spacing:20
             RowLayout {
                 Layout.fillWidth:true
-                T {text:Theme.t("Эквалайзер");font.pixelSize:dialog.narrow ? 18 : 23;font.weight:Font.Bold;Layout.fillWidth:true}
-                Chip {
-                    objectName:"eqEnabled"
-                    primary:!!dialog.eq?.enabled
-                    text:primary ? Theme.t("Включён") : Theme.t("Выключен")
-                    onClicked:dialog.update(e=>e.enabled=!e.enabled)
+                ColumnLayout {
+                    Layout.fillWidth:true;spacing:4
+                    T {text:Theme.t("Звук");font.pixelSize:22;font.weight:Font.DemiBold}
+                    T {Layout.fillWidth:true;text:dialog.bank.selected || Theme.t("Основной профиль");color:Theme.muted;font.pixelSize:12}
                 }
-                IconButton {id:closeButton;glyph:"close";text:Theme.t("Закрыть эквалайзер");onClicked:dialog.close()}
+                IconButton {id:closeButton;glyph:"close";text:Theme.t("Закрыть");onClicked:dialog.close()}
             }
             RowLayout {
-                Layout.fillWidth:true
-                spacing:9
-                T {text:Theme.t("Профиль");font.pixelSize:11;color:Theme.muted}
-                T {text:dialog.bank.selected || Theme.t("Основной");font.pixelSize:13;Layout.fillWidth:true;Layout.minimumWidth:0}
-                Chip {
-                    objectName:"eqManage"
-                    text:dialog.managing ? Theme.t("Готово") : Theme.t("Профили")
-                    onClicked:{dialog.managing=!dialog.managing;dialog.confirming=false}
+                Layout.fillWidth:true;spacing:20
+                Repeater {
+                    model:[Theme.t("Эквалайзер"),Theme.t("Громкость")]
+                    Button {
+                        id:soundTab
+                        required property int index
+                        required property string modelData
+                        objectName:index===0 ? "soundEqualizerTab" : "soundNormalizationTab"
+                        Layout.fillWidth:true
+                        implicitHeight:40;padding:0;hoverEnabled:true
+                        Accessible.role:Accessible.PageTab
+                        Accessible.name:modelData
+                        Accessible.checkable:true
+                        Accessible.checked:dialog.page===index
+                        contentItem:T {text:parent.modelData;font.pixelSize:13;font.weight:dialog.page===parent.index ? Font.DemiBold : Font.Normal;color:dialog.page===parent.index ? Theme.text : Theme.muted;verticalAlignment:Text.AlignVCenter}
+                        background:Item {
+                            Rectangle {anchors.bottom:parent.bottom;width:parent.width;height:2;radius:1;color:dialog.page===soundTab.index ? Theme.accent : Theme.line}
+                            Rectangle {anchors.fill:parent;radius:5;color:"transparent";border.width:soundTab.visualFocus ? 2 : 0;border.color:Theme.accent}
+                        }
+                        onClicked:dialog.switchPage(index)
+                    }
+                }
+            }
+            RowLayout {
+                Layout.fillWidth:true;spacing:16
+                ColumnLayout {
+                    Layout.fillWidth:true;spacing:6
+                    T {Layout.fillWidth:true;text:dialog.page===0 ? Theme.t("Настрой звучание") : Theme.t("Ровная громкость треков");font.pixelSize:15;font.weight:Font.Medium;wrapMode:Text.WordWrap}
+                    T {Layout.fillWidth:true;text:dialog.page===0 ? Theme.t("Выбери пресет или измени кривую.") : Theme.t("Меньше перепадов при переключении музыки.");font.pixelSize:12;color:Theme.muted;wrapMode:Text.WordWrap;elide:Text.ElideNone}
+                }
+                UiSwitch {
+                    objectName:dialog.page===0 ? "eqEnabled" : "normalizeAudio"
+                    text:dialog.page===0 ? Theme.t("Эквалайзер") : Theme.t("Нормализация громкости")
+                    checked:dialog.page===0 ? !!dialog.eq?.enabled : !!dialog.eq?.normalize
+                    onToggled:{
+                        if(dialog.page===0)dialog.update(e=>e.enabled=checked)
+                        else dialog.update(e=>e.normalize=checked)
+                        checked=Qt.binding(()=>dialog.page===0 ? !!dialog.eq?.enabled : !!dialog.eq?.normalize)
+                    }
                 }
             }
             ColumnLayout {
-                visible:dialog.managing
-                Layout.fillWidth:true
-                spacing:10
+                id:eqPage
+                visible:dialog.page===0
+                Layout.fillWidth:true;spacing:16
+                onVisibleChanged:if(visible && !Theme.reducedMotion)eqReveal.restart()
+                NumberAnimation {id:eqReveal;target:eqPage;property:"opacity";from:.35;to:1;duration:150;easing.type:Easing.OutCubic}
                 Flow {
-                    Layout.fillWidth:true;spacing:6
+                    Layout.fillWidth:true;spacing:8
                     Repeater {
-                        model:[""].concat(dialog.bank.names)
+                        model:[Theme.t("Ровно"),Theme.t("Бас"),Theme.t("Вокал"),Theme.t("Тепло")]
                         Chip {
+                            required property int index
                             required property string modelData
-                            text:modelData || Theme.t("Основной")
-                            width:Math.min(implicitWidth,parent.width)
-                            primary:modelData===dialog.bank.selected
-                            onClicked:dialog.changeProfile("select",modelData)
+                            text:modelData
+                            onClicked:dialog.preset(index)
                         }
                     }
                 }
-                RowLayout {
-                    Layout.fillWidth:true
-                    UiTextField {
-                        id:profileName;objectName:"eqName"
-                        placeholderText:Theme.t("Название копии")
-                        Accessible.name:placeholderText
-                        maximumLength:36
-                        Layout.fillWidth:true;Layout.minimumWidth:0
-                        onAccepted:if(createProfile.enabled)createProfile.clicked()
-                    }
-                    Chip {
-                        id:createProfile;objectName:"eqCreate"
-                        text:Theme.t("Создать")
-                        enabled:!!profileName.text.trim() && dialog.bank.names.length<12 &&
-                            !dialog.bank.names.includes(profileName.text.trim()) && profileName.text.trim()!==Theme.t("Основной")
-                        onClicked:dialog.changeProfile("new",profileName.text.trim())
-                    }
-                }
-                T {
-                    visible:!!dialog.outputName
-                    text:dialog.outputName+"  ·  "+(dialog.bank.bound || Theme.t("Без привязки"))
-                    color:Theme.muted;font.pixelSize:11
-                    Layout.fillWidth:true;Layout.minimumWidth:0
-                }
-                Flow {
-                    Layout.fillWidth:true;spacing:6
-                    Chip {
-                        objectName:"eqLink"
-                        visible:!!dialog.bank.selected && !dialog.confirming
-                        enabled:!!dialog.bank.device
-                        readonly property bool linked:dialog.bank.bound===dialog.bank.selected
-                        text:linked ? Theme.t("Отвязать") : Theme.t("Для этого выхода")
-                        onClicked:dialog.changeProfile(linked ? "unlink" : "link")
-                    }
-                    Chip {
-                        visible:!!dialog.bank.selected
-                        text:dialog.confirming ? Theme.t("Удалить профиль?") : Theme.t("Удалить")
-                        destructive:dialog.confirming
-                        onClicked:if(dialog.confirming)dialog.changeProfile("remove");else dialog.confirming=true
-                    }
-                    Chip {visible:dialog.confirming;text:Theme.t("Отмена");onClicked:dialog.confirming=false}
-                }
-                Rectangle {Layout.fillWidth:true;implicitHeight:1;color:Theme.line}
-            }
-            Flow {
-                Layout.fillWidth:true;spacing:6
-                Repeater {
-                    model:["A","B"]
-                    Chip {
-                        required property int index
-                        required property string modelData
-                        text:modelData;primary:dialog.profiles?.slot===index
-                        Accessible.name:Theme.t("Профиль ")+text
-                        onClicked:dialog.update((e,b,p)=>p.slot=index)
-                    }
-                }
-                Item {width:6;height:1}
-                Repeater {
-                    model:[Theme.t("Ровно"),Theme.t("Бас"),Theme.t("Вокал"),Theme.t("Тепло")]
-                    Chip {
-                        required property int index
-                        required property string modelData
-                        text:modelData
-                        onClicked:dialog.preset(index)
-                    }
-                }
-            }
             Rectangle {
-                Layout.fillWidth:true;implicitHeight:dialog.narrow ? 174 : 220
+                Layout.fillWidth:true;implicitHeight:dialog.narrow ? 158 : 184
                 radius:14;color:Theme.background;border.color:Theme.line
                 Item {
                     id:plot
@@ -281,7 +270,10 @@ UiDialog {
                         id:curve
                         anchors.fill:parent
                         property var source:dialog.eq
-                        onSourceChanged:requestPaint()
+                        onWidthChanged:requestPaint()
+                        onHeightChanged:requestPaint()
+                        onSourceChanged:if(visible)requestPaint()
+                        onVisibleChanged:if(visible)requestPaint()
                         onPaint:{
                             const ctx=getContext("2d")
                             ctx.reset()
@@ -339,14 +331,24 @@ UiDialog {
                     }
                 }
             }
+
+                RowLayout {
+                    Layout.fillWidth:true
+                    T {Layout.fillWidth:true;text:Theme.t("Тяни точки, чтобы настроить частоты.");font.pixelSize:11;color:Theme.muted;wrapMode:Text.WordWrap}
+                    Chip {objectName:"eqFlat";text:Theme.t("Сбросить");onClicked:dialog.preset(0)}
+                }
+                Fold {objectName:"eqDetails";text:Theme.t("Точная настройка");expanded:dialog.eqDetails;onClicked:dialog.eqDetails=!dialog.eqDetails}
+                ColumnLayout {
+                    visible:dialog.eqDetails
+                    Layout.fillWidth:true;spacing:14
             Flow {
                 Layout.fillWidth:true
                 spacing:10
                 Row {
                     spacing:6
-                    Chip {text:"‹";Accessible.name:Theme.t("Предыдущая полоса");onClicked:dialog.selected=(dialog.selected+7)%8}
+                    Chip {icon.source:"qrc:/icons/chevron-left.svg";Accessible.name:Theme.t("Предыдущая полоса");onClicked:dialog.selected=(dialog.selected+7)%8}
                     Chip {text:Theme.t("Полоса ")+(dialog.selected+1);primary:!!dialog.band?.enabled;onClicked:dialog.update((e,b)=>b.enabled=!b.enabled)}
-                    Chip {text:"›";Accessible.name:Theme.t("Следующая полоса");onClicked:dialog.selected=(dialog.selected+1)%8}
+                    Chip {icon.source:"qrc:/icons/chevron-right.svg";Accessible.name:Theme.t("Следующая полоса");onClicked:dialog.selected=(dialog.selected+1)%8}
                 }
                 Row {
                     spacing:6
@@ -373,12 +375,159 @@ UiDialog {
                 Layout.fillWidth:true
                 Chip {text:Theme.t("Лимитер");primary:!!dialog.eq?.limiter;onClicked:dialog.update(e=>e.limiter=!e.limiter)}
                 Item {Layout.fillWidth:true}
-                Chip {text:Theme.t("Копия в ")+(dialog.profiles?.slot===0 ? "B" : "A");onClicked:dialog.update((e,b,p)=>p.slots[1-p.slot]=JSON.parse(JSON.stringify(e)))}
+
             }
+
+                }
+            }
+            ColumnLayout {
+                id:normPage
+                visible:dialog.page===1
+                Layout.fillWidth:true;spacing:16
+                onVisibleChanged:if(visible && !Theme.reducedMotion)normReveal.restart()
+                NumberAnimation {id:normReveal;target:normPage;property:"opacity";from:.35;to:1;duration:150;easing.type:Easing.OutCubic}
+                RowLayout {
+                    Layout.fillWidth:true;spacing:8
+                    Repeater {
+                        model:[-18,-14,-11]
+                        Chip {
+                            required property int modelData
+                            required property int index
+                            Layout.fillWidth:true
+                            Layout.preferredWidth:1
+                            implicitHeight:42
+                            text:[Theme.t("Тихо"),Theme.t("Стандартно"),Theme.t("Громко")][index]
+                            primary:dialog.eq?.target_lufs===modelData
+                            onClicked:dialog.update(e=>{e.normalize=true;e.target_lufs=modelData})
+                        }
+                    }
+                }
+                T {
+                    Layout.fillWidth:true
+                    text:dialog.eq?.normalize ? Theme.t("Громкость выравнивается автоматически. Ползунок плеера остаётся под твоим управлением.") : Theme.t("Включи выравнивание или выбери подходящий уровень.")
+                    font.pixelSize:12;color:Theme.muted;wrapMode:Text.WordWrap;elide:Text.ElideNone
+                }
+                Fold {objectName:"normDetails";text:Theme.t("Точная настройка");expanded:dialog.normDetails;onClicked:dialog.normDetails=!dialog.normDetails}
+                ColumnLayout {
+                    visible:dialog.normDetails
+                    Layout.fillWidth:true;spacing:16
+                RowLayout {
+                    visible:!!dialog.eq?.normalize
+                    Layout.fillWidth:true
+                    T {Layout.fillWidth:true;text:Theme.t("Ограничивать усиление");font.pixelSize:12;wrapMode:Text.WordWrap}
+                    UiSwitch {
+                        text:Theme.t("Ограничивать усиление")
+                        checked:!!dialog.eq?.bounded
+                        onToggled:{
+                            dialog.update(e=>e.bounded=checked)
+                            checked=Qt.binding(()=>!!dialog.eq?.bounded)
+                        }
+                    }
+                }
+                GridLayout {
+                    visible:!!dialog.eq?.normalize
+                    Layout.fillWidth:true
+                    columns:dialog.narrow ? 1 : 2
+                    columnSpacing:18
+                    Parameter {label:dialog.eq?.bounded ? Theme.t("Цель, RMS dBFS") : Theme.t("Цель, LUFS");field:"target_lufs";low:-24;high:-10;digits:0}
+                    Parameter {label:dialog.eq?.bounded ? Theme.t("Пик, dBFS") : Theme.t("Пик, dBTP");field:"peak_dbtp";low:-6;high:-1;digits:0}
+                }
+                Parameter {
+                    visible:!!dialog.eq?.normalize && !!dialog.eq?.bounded
+                    label:Theme.t("Максимальное усиление, дБ");field:"max_gain";low:0;high:12;digits:0
+                }
+
+                    T {
+                        Layout.fillWidth:true
+                        text:dialog.eq?.bounded ? Theme.t("Плавное выравнивание с ограничением усиления. Уровень измеряется по RMS.") : Theme.t("EBU R128. Выравнивание по воспринимаемой громкости. Тихие записи могут усиливаться более чем на 12 дБ.")
+                        font.pixelSize:11;color:Theme.muted;wrapMode:Text.WordWrap;elide:Text.ElideNone
+                    }
+                }
+            }
+            Rectangle {Layout.fillWidth:true;implicitHeight:1;color:Theme.line}
+            Fold {objectName:"soundProfiles";text:Theme.t("Профили и сравнение A/B");expanded:dialog.managing;onClicked:dialog.managing=!dialog.managing}
+            ColumnLayout {
+                visible:dialog.managing
+                Layout.fillWidth:true
+                spacing:10
+                RowLayout {
+                    Layout.fillWidth:true;spacing:8
+                    T {text:Theme.t("Сравнение");font.pixelSize:12;color:Theme.muted;Layout.fillWidth:true}
+                    Repeater {
+                        model:["A","B"]
+                        Chip {
+                            required property int index
+                            required property string modelData
+                            primary:dialog.profiles?.slot===index
+                            text:modelData
+                            onClicked:dialog.update((e,b,p)=>p.slot=index)
+                        }
+                    }
+                    Chip {text:Theme.t("Копия в ")+(dialog.profiles?.slot===0 ? "B" : "A");onClicked:dialog.update((e,b,p)=>p.slots[1-p.slot]=JSON.parse(JSON.stringify(e)))}
+                }
+                Flow {
+                    Layout.fillWidth:true;spacing:6
+                    Repeater {
+                        model:[""].concat(dialog.bank.names)
+                        Chip {
+                            required property string modelData
+                            text:modelData || Theme.t("Основной")
+                            width:Math.min(implicitWidth,parent.width)
+                            primary:modelData===dialog.bank.selected
+                            onClicked:dialog.changeProfile("select",modelData)
+                        }
+                    }
+                }
+                RowLayout {
+                    Layout.fillWidth:true
+                    UiTextField {
+                        id:profileName;objectName:"eqName"
+                        placeholderText:Theme.t("Название копии")
+                        Accessible.name:placeholderText
+                        maximumLength:36
+                        Layout.fillWidth:true;Layout.minimumWidth:0
+                        onAccepted:if(createProfile.enabled)createProfile.clicked()
+                    }
+                    Chip {
+                        id:createProfile;objectName:"eqCreate"
+                        text:Theme.t("Создать")
+                        enabled:!!profileName.text.trim() && dialog.bank.names.length<12 &&
+                            !dialog.bank.names.includes(profileName.text.trim()) && profileName.text.trim()!==Theme.t("Основной")
+                        onClicked:dialog.changeProfile("new",profileName.text.trim())
+                    }
+                }
+                T {
+                    visible:!!dialog.outputName
+                    text:dialog.outputName+"  ·  "+(dialog.bank.bound || Theme.t("Без привязки"))
+                    color:Theme.muted;font.pixelSize:11
+                    Layout.fillWidth:true;Layout.minimumWidth:0
+                }
+                Flow {
+                    Layout.fillWidth:true;spacing:6
+                    Chip {
+                        objectName:"eqLink"
+                        visible:!!dialog.bank.selected && !dialog.confirming
+                        enabled:!!dialog.bank.device
+                        readonly property bool linked:dialog.bank.bound===dialog.bank.selected
+                        text:linked ? Theme.t("Отвязать") : Theme.t("Для этого выхода")
+                        onClicked:dialog.changeProfile(linked ? "unlink" : "link")
+                    }
+                    Chip {
+                        visible:!!dialog.bank.selected
+                        text:dialog.confirming ? Theme.t("Удалить профиль?") : Theme.t("Удалить")
+                        destructive:dialog.confirming
+                        onClicked:if(dialog.confirming)dialog.changeProfile("remove");else dialog.confirming=true
+                    }
+                    Chip {visible:dialog.confirming;text:Theme.t("Отмена");onClicked:dialog.confirming=false}
+                }
+                Rectangle {Layout.fillWidth:true;implicitHeight:1;color:Theme.line}
+            }
+
             T {
-                Layout.fillWidth:true;font.pixelSize:11;color:Theme.t(backend.state.eqError) ? "#ff9696" : Theme.muted
-                text:Theme.t(backend.state.eqError) || Theme.t("Тяни точки или вводи значения. Кривая рассчитана для 48 кГц до входного усиления и лимитера.")
-                wrapMode:Text.WordWrap;elide:Text.ElideNone
+                visible:!!backend.state.eqError
+                Layout.fillWidth:true
+                text:Theme.t(backend.state.eqError)
+                font.pixelSize:12;color:"#ff9696";wrapMode:Text.WordWrap;elide:Text.ElideNone
             }
         }
     }

@@ -2127,6 +2127,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "secret-service",
+ "semver",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -2179,7 +2180,7 @@ dependencies = [
 
 [[package]]
 name = "neisora-qt"
-version = "2.0.3"
+version = "2.1.0-alpha.2"
 dependencies = [
  "ashpd",
  "dirs 5.0.1",
