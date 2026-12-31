@@ -463,7 +463,10 @@ impl Player {
             ("idle".into(), "yes".into()),
             ("vid".into(), "no".into()),
             ("vo".into(), "null".into()),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             ("audio-fallback-to-null".into(), "yes".into()),
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            ("audio-fallback-to-null".into(), "no".into()),
             ("audio-client-name".into(), "neisora".into()),
             ("access-references".into(), "no".into()),
             ("cache".into(), "yes".into()),

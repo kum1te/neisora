@@ -8,3 +8,7 @@ publish = false
 [dependencies]
 rquickjs = "=0.14.0"
 serde_json = "1"
+
+# QuickJS does not ship pre-generated bindings for the phone targets.
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+rquickjs = { version = "=0.14.0", features = ["bindgen"] }

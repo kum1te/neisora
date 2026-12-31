@@ -1,0 +1,38 @@
+name: Mobile playback core
+on:
+  push:
+    branches: [mobile]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-linux-android
+            runner: ubuntu-24.04
+          - target: aarch64-apple-ios
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - run: node --test mobile/media-session.test.cjs
+      - run: rustup target add ${{ matrix.target }}
+      - name: Check JNI callbacks with a host-only echo fixture
+        if: runner.os == 'Linux'
+        run: bash mobile/native/tests/check-jni.sh
+      - name: Build and verify the private Android test APK
+        if: runner.os == 'Linux'
+        run: bash mobile/native/android/build-debug.sh
+      - name: Compile SwiftUI and link unsigned iPhone app
+        if: runner.os == 'macOS'
+        run: |
+          bash mobile/native/ios/build-unsigned.sh
+          archive=src-tauri/target/${{ matrix.target }}/debug/libneisora_mobile.a
+          nm -g "$archive" > "$RUNNER_TEMP/mobile-symbols.txt"
+          grep -E ' T _?neisora_mobile_run$' "$RUNNER_TEMP/mobile-symbols.txt"

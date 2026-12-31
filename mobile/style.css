@@ -1,0 +1,55 @@
+* { box-sizing:border-box }
+:root { color-scheme:dark; --accent:#d5c6ff; background:#0c0d10; color:#f4f3f6; font:16px system-ui,sans-serif }
+body, dialog { margin:auto; width:min(100%,520px); height:100vh; height:100dvh; padding:max(14px,env(safe-area-inset-top)) 18px max(8px,env(safe-area-inset-bottom)) }
+body { display:flex; flex-direction:column; background:linear-gradient(#231f32,transparent 42%) }
+header,nav,.top,.controls,#mini,.row,.info,.times { display:flex; align-items:center; gap:12px }
+header { font-size:22px; font-weight:750; letter-spacing:-1px; gap:7px }
+header svg { width:34px; height:34px }
+small,.times { color:#b9b4c6; font-size:13px; font-weight:400; letter-spacing:normal }
+header small { margin-left:auto }
+main { overflow:auto; flex:1; scrollbar-width:none }
+h1 { font-size:28px; letter-spacing:-1px; margin:22px 0 16px }
+h2 { font-size:20px; margin:24px 0 12px }
+button,input { font:inherit; color:inherit; border:0; background:none; padding:0; min-height:46px; min-width:46px }
+button { cursor:pointer; display:grid; place-items:center; touch-action:manipulation }
+button:active { opacity:.65 }
+svg { width:24px; height:24px }
+input { width:100%; margin:0 0 12px; accent-color:var(--accent) }
+input[type=search] { background:#302c3c; border-radius:16px; padding:0 16px }
+.art { display:block; position:relative; overflow:hidden; width:50px; aspect-ratio:1; border-radius:10%; flex:none; background:radial-gradient(circle at 62% 34%,#ffecd3 0 7%,transparent 7.5%),linear-gradient(155deg,#302145,#a78fc9 36%,#ffb699 60%,#44285b); filter:hue-rotate(var(--tone)) }
+.art:before,.art:after { content:""; position:absolute; inset:50% -30% -50%; border-radius:42%; transform:rotate(var(--angle)); background:linear-gradient(165deg,#745180,#160e30 55%) }
+.art:after { inset:66% -20% -60%; background:repeating-radial-gradient(ellipse at bottom,#181428 0 4%,#392854 4.5% 5%); transform:rotate(-18deg) }
+.cards { display:flex; overflow:auto; gap:14px; scrollbar-width:none; scroll-snap-type:x proximity }
+.cards button { flex:0 0 44%; min-width:0; display:block; text-align:left; scroll-snap-align:start }
+.cards .art { width:100%; margin-bottom:9px }
+.row { width:100%; text-align:left; min-width:0; padding:7px 0 }
+.info,.row { flex:1; min-width:0 }
+.meta { flex:1; min-width:0 }
+b,.meta small { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.meta small { margin-top:3px }
+.active, [aria-pressed=true] { color:var(--accent) }
+#mini { background:#302b40; border-radius:18px; padding:2px 6px 2px 10px; gap:0 }
+#mini .art { width:42px }
+nav { padding-top:8px; gap:0 }
+nav button { flex:1; color:#aaa5b7; font-size:12px; gap:4px }
+nav svg { width:60px; height:30px; padding:3px 18px; border-radius:20px }
+nav .active svg { background:#43395f }
+dialog { max-width:100%; max-height:100%; border:none; color:inherit; background:linear-gradient(#372e49,#141318 75%) }
+dialog::backdrop { background:#09080cff }
+.top,.controls,.times { justify-content:space-between }
+.top { font-weight:600 }
+#details>.art { width:min(94%,42vh); margin:4vh auto }
+.info b { font-size:22px }
+#details input { margin:8px 0 -8px }
+.controls { margin:3vh auto; max-width:280px }
+.controls button { width:58px; height:58px }
+.controls button:nth-child(2) { border-radius:50%; background:var(--accent); color:#16121e; width:76px; height:76px }
+.controls svg { width:30px; height:30px }
+@media(max-height:500px) { header { display:none } #details>.art { float:left; width:36%; margin:0 16px 0 0 } }
+#mini,dialog { overscroll-behavior-y:contain; user-select:none; -webkit-user-select:none }
+#mini { touch-action:pan-x pinch-zoom }
+dialog::before { content:""; display:block; margin:0 auto 4px; background:#ffffff55; width:40px; height:4px; border-radius:4px }
+@media (prefers-reduced-motion:no-preference) {
+  dialog[open] { animation:rise .22s ease-out }
+  @keyframes rise { from { transform:translateY(100%) } }
+}

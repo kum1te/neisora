@@ -185,12 +185,24 @@ impl Engine {
         .into_iter()
         .chain(options.iter().copied())
         {
-            let name = CString::new(name).map_err(|_| "mpv option name contains NUL")?;
-            let value = CString::new(value).map_err(|_| "mpv option value contains NUL")?;
-            check(
-                unsafe { mpv_set_option_string(engine.0.as_ptr(), name.as_ptr(), value.as_ptr()) },
-                "mpv_set_option_string",
-            )?;
+            let key = CString::new(name).map_err(|_| "mpv option name contains NUL")?;
+            let setting = CString::new(value).map_err(|_| "mpv option value contains NUL")?;
+            let result = unsafe {
+                mpv_set_option_string(engine.0.as_ptr(), key.as_ptr(), setting.as_ptr())
+            };
+            // Audio-only mobile builds can omit the scripting subsystem entirely.
+            // If present, both script switches must still be disabled successfully.
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                const MPV_ERROR_OPTION_NOT_FOUND: c_int = -5;
+                if result == MPV_ERROR_OPTION_NOT_FOUND
+                    && value == "no"
+                    && matches!(name, "load-scripts" | "ytdl")
+                {
+                    continue;
+                }
+            }
+            check(result, "mpv_set_option_string")?;
         }
         check(
             unsafe { mpv_initialize(engine.0.as_ptr()) },

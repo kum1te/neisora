@@ -33,13 +33,16 @@ use neisora_player::{
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    ffi::{c_char, CString},
+    ffi::c_char,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
 };
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod mobile;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 extern "C" {
     fn neisora_qt_memory_defaults();
     fn neisora_qt_run(
@@ -63,8 +66,13 @@ extern "C" {
 static BACKEND: OnceLock<Arc<Backend>> = OnceLock::new();
 fn publish(event: Value) {
     if let Ok(bytes) = serde_json::to_vec(&event) {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        mobile::publish(&bytes);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         // Qt copies the payload synchronously and never retains the Rust pointer.
-        unsafe { neisora_qt_publish(bytes.as_ptr().cast(), bytes.len()) };
+        unsafe {
+            neisora_qt_publish(bytes.as_ptr().cast(), bytes.len())
+        };
     }
 }
 fn state(value: Value) {
@@ -797,6 +805,10 @@ extern "C" fn dispatch(data: *const c_char, length: usize) {
     let Some((action, mut args, account)) = commands::parse(raw) else {
         return;
     };
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if !mobile::allowed(&action) {
+        return;
+    }
     let Some(this) = BACKEND.get().cloned() else {
         return;
     };
@@ -1002,6 +1014,7 @@ fn make_tone(path: &std::path::Path) -> Result<(), String> {
 }
 // Disk QML has access to the native command bridge. It is a development
 // input, never a customization mechanism for the primary account.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn qml_entry(
     args: &[String],
     production: bool,
@@ -1044,7 +1057,9 @@ fn external_qml_is_development_only_and_never_uses_primary_profile() {
     assert!(qml_entry(&args[..1], false, true).is_err());
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use std::ffi::CString;
     let args: Vec<_> = std::env::args().collect();
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
         println!("neisora-qt {}", env!("CARGO_PKG_VERSION"));
@@ -1087,15 +1102,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 "neisora-qt-preview"
             });
+    run_backend(
+        directory,
+        args,
+        !capture.as_bytes().is_empty(),
+        production_profile,
+        || unsafe { neisora_qt_run(dispatch, capture.as_ptr(), qml.as_ptr(), check_package) },
+    )
+}
+
+fn run_backend(
+    directory: PathBuf,
+    args: Vec<String>,
+    smoke: bool,
+    _production_profile: bool,
+    serve: impl FnOnce() -> i32,
+) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&directory)?;
     neisora_core::platform::private_directory(&directory)?;
-    #[cfg(unix)]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _profile_lock = neisora_core::platform::ProfileLock::acquire(&directory)?;
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
     let Some(mut instance) = neisora_core::platform::ProfileInstance::acquire(&directory)?
     else {
         return Ok(());
     };
     #[cfg(target_os = "linux")]
-    let migration_warning = production_profile
+    let migration_warning = _production_profile
         && dirs::data_local_dir().is_some_and(|root| {
             neisora_core::ui_migration::import_webkit_ui(
                 &root.join("local.kumite.vesper"),
@@ -1119,7 +1152,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     #[cfg(windows)]
     runtime.spawn(instance.listener(|| publish(json!({"type":"window","action":"raise"}))));
-    #[cfg(unix)]
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
     if let Some(socket) = instance.take_socket() {
         let _guard = runtime.enter();
         let socket = tokio::net::UnixDatagram::from_std(socket)?;
@@ -1146,6 +1179,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let local_music = Arc::new(neisora_core::local_music::LocalMusic::new(
         directory.clone(),
     ));
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if local_music.status().folders.is_empty() {
+        let imports = directory.parent().ok_or("Missing app directory")?.join("Music");
+        std::fs::create_dir_all(&imports)?;
+        neisora_core::platform::private_directory(&imports)?;
+        local_music.add_folder(imports)?;
+    }
     let mut local_updates = local_music.subscribe_updates();
     {
         let _guard = runtime.enter();
@@ -1248,7 +1288,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         radio: Arc::new(tokio::sync::Mutex::new(())),
         runtime: runtime.handle().clone(),
         directory,
-        smoke: !capture.as_bytes().is_empty(),
+        smoke,
         migration_warning,
     });
     let _ = BACKEND.set(this.clone());
@@ -1322,7 +1362,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     event_backend.observe_playback(&value, view.playback_generation, item);
                     #[cfg(target_os = "linux")]
                     event_backend.media_playback(view.playback_generation, &value);
-                    // Only scalar copies cross the ABI. Qt queues them on the GUI thread.
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    publish(json!({
+                        "type":"playback", "generation":view.playback_generation.to_string(),
+                        "position":value.position, "duration":value.duration, "volume":value.volume,
+                        "paused":value.paused, "buffering":value.buffering, "active":value.active
+                    }));
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     unsafe {
                         neisora_qt_playback(
                             view.playback_generation,
@@ -1369,9 +1415,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         backend.recover_stream(error).await;
                     });
                 }
-                PlayerEvent::AudioLevel(level) => unsafe {
-                    neisora_qt_level(level.rms.into(), level.peak.into())
-                },
+                PlayerEvent::AudioLevel(level) => {
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    unsafe {
+                        neisora_qt_level(level.rms.into(), level.peak.into())
+                    };
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    let _ = level;
+                }
                 PlayerEvent::AudioOutput(output) => {
                     event_backend.eq_output(Some(&output.selected)).await;
                     state(json!({"audio":output}));
@@ -1414,7 +1465,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _guard = runtime.enter();
         player.start();
     }
-    let result = unsafe { neisora_qt_run(dispatch, capture.as_ptr(), qml.as_ptr(), check_package) };
+    let result = serve();
     this.login_cancel.send_replace(true);
     audio_worker.abort();
     *this.prefetch.lock().unwrap() = prefetch::Slot::default();
