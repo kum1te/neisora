@@ -32,7 +32,8 @@ b,.meta small { display:block; overflow:hidden; white-space:nowrap; text-overflo
 #mini .art { width:42px }
 nav { padding-top:8px; gap:0 }
 nav button { flex:1; color:#aaa5b7; font-size:12px; gap:4px }
-nav .active svg { background:#43395f; width:60px; height:30px; padding:3px; border-radius:20px }
+nav svg { width:60px; height:30px; padding:3px 18px; border-radius:20px }
+nav .active svg { background:#43395f }
 dialog { max-width:100%; max-height:100%; border:none; color:inherit; background:linear-gradient(#372e49,#141318 75%) }
 dialog::backdrop { background:#09080cff }
 .top,.controls,.times { justify-content:space-between }
@@ -45,3 +46,10 @@ dialog::backdrop { background:#09080cff }
 .controls button:nth-child(2) { border-radius:50%; background:var(--accent); color:#16121e; width:76px; height:76px }
 .controls svg { width:30px; height:30px }
 @media(max-height:500px) { header { display:none } #details>.art { float:left; width:36%; margin:0 16px 0 0 } }
+#mini,dialog { overscroll-behavior-y:contain; user-select:none; -webkit-user-select:none }
+#mini { touch-action:pan-x pinch-zoom }
+dialog::before { content:""; display:block; margin:0 auto 4px; background:#ffffff55; width:40px; height:4px; border-radius:4px }
+@media (prefers-reduced-motion:no-preference) {
+  dialog[open] { animation:rise .22s ease-out }
+  @keyframes rise { from { transform:translateY(100%) } }
+}
