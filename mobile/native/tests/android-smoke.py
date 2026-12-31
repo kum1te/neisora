@@ -135,17 +135,46 @@ def verify_controls():
     shell("cmd", "media_session", "dispatch", "play")
     playback("FixtureB", True)
     pid = shell("pidof", PACKAGE).strip()
-    result = shell("run-as", PACKAGE, "am", "stopservice", "--user", "0",
-                   "-n", PACKAGE + "/.PlaybackService")
+    try:
+        result = shell("run-as", PACKAGE, "am", "stopservice", "--user", "0",
+                       "-n", PACKAGE + "/.PlaybackService")
+    except subprocess.CalledProcessError as error:
+        response = (error.stdout + error.stderr).decode("utf8", errors="replace")
+        if error.returncode == 255 and "Service stopped" in response.splitlines():
+            # Android 15 am can report a completed stop on stderr with code 255.
+            # The audio/session postconditions below must still pass.
+            result = "Service stopped"
+        else:
+            save_stop_failure(error)
+            raise RuntimeError("Service stop command failed") from error
     if "Service stopped" not in result:
         raise RuntimeError("Playback service did not stop")
+    verify_service_stopped(pid)
+
+
+def save_stop_failure(error):
+        # This harness accepts only a disposable AVD with synthetic tracks.
+        # Retain transport output locally so a failed stop is diagnosable.
+        output = APK.parent / "service-stop-failure.txt"
+        output.write_text(
+            f"ADB exit code: {error.returncode}\n"
+            + error.stdout.decode("utf8", errors="replace") + "\n"
+            + error.stderr.decode("utf8", errors="replace") + "\n"
+            + shell("dumpsys", "activity", "services", PACKAGE),
+            encoding="utf8",
+        )
+
+
+def verify_service_stopped(pid):
     deadline = time.monotonic() + 15
     while True:
         session = shell("dumpsys", "media_session")
         configurations = shell("dumpsys", "audio").splitlines()
         active = any(re.search(r"u/pid:\d+/" + re.escape(pid) + r"\b", line)
                      and "state:started" in line for line in configurations)
-        if PACKAGE not in session and not active:
+        # MediaSessionService retains UID/package history after session removal.
+        registered = re.search(r"^\s*package=" + re.escape(PACKAGE) + r"\s*$", session, re.MULTILINE)
+        if not registered and not active:
             break
         if time.monotonic() >= deadline:
             raise RuntimeError("Audio or media session survived service destruction")
