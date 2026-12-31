@@ -23,12 +23,20 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - run: node --test mobile/media-session.test.cjs
       - run: rustup target add ${{ matrix.target }}
-      - name: Configure Android C compiler
+      - name: Check JNI callbacks with a host-only echo fixture
         if: runner.os == 'Linux'
+        run: bash mobile/native/tests/check-jni.sh
+      - name: Build and link the Android adapter with libmpv
+        if: runner.os == 'Linux'
+        run: bash mobile/native/check-android.sh
+      - name: Configure iOS bindings
+        if: runner.os == 'macOS'
         run: |
-          bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          test -x "$bin/aarch64-linux-android26-clang"
-          echo "CC_aarch64_linux_android=$bin/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
-          echo "AR_aarch64_linux_android=$bin/llvm-ar" >> "$GITHUB_ENV"
-      - name: Check embedded player without linking a device binary
-        run: cargo check --locked --manifest-path src-tauri/Cargo.toml -p neisora-player --features native-mpv --target ${{ matrix.target }}
+          echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios=-isysroot $(xcrun --sdk iphoneos --show-sdk-path)" >> "$GITHUB_ENV"
+      - name: Build iOS archive and check exported entry point
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --locked --manifest-path src-tauri/Cargo.toml -p neisora-mobile --target ${{ matrix.target }}
+          archive=src-tauri/target/${{ matrix.target }}/debug/libneisora_mobile.a
+          nm -g "$archive" > "$RUNNER_TEMP/mobile-symbols.txt"
+          grep -E ' T _?neisora_mobile_run$' "$RUNNER_TEMP/mobile-symbols.txt"

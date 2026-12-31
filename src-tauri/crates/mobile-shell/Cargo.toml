@@ -1,0 +1,19 @@
+[package]
+name = "neisora-mobile"
+version = "2.0.3"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+neisora-core = { path = "../app-core" }
+neisora-player = { path = "../player-core", features = ["native-mpv", "native-only-extractor"] }
+serde_json = "1"
+rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+dirs = "5"
+url = "2"
