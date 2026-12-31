@@ -231,6 +231,8 @@ function startAudio(source) {
 function loadAudio(autoplay) {
   const old = audio
   const source = audio = new Audio()
+  const session = bindMediaSession(source, tracks[current][0], () => audio === source,
+    () => startAudio(source), offset => select(current + offset, false))
   if (old) {
     old.pause()
     URL.revokeObjectURL(old.src)
@@ -242,12 +244,14 @@ function loadAudio(autoplay) {
   source.onplaying = source.onpause = source.onerror = () => {
     if (audio !== source) return
     playing = !source.paused && !source.error
+    session.update(playing)
     statusLabel.textContent = source.error ? "Ошибка аудио" : "На устройстве"
     syncControls()
   }
   source.ondurationchange = () => {
     if (audio !== source || !Number.isFinite(source.duration)) return
     tracks[current][2] = source.duration
+    session.position()
     results()
     if (dialog.open && !queue) {
       const slider = $("#details input")
@@ -256,6 +260,7 @@ function loadAudio(autoplay) {
       $(".times").lastChild.textContent = time(source.duration)
     }
   }
+  source.onseeked = session.position
   source.ontimeupdate = () => {
     if (audio !== source) return
     position = source.currentTime

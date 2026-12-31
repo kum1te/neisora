@@ -1,0 +1,34 @@
+name: Mobile playback core
+on:
+  push:
+    branches: [mobile]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-linux-android
+            runner: ubuntu-24.04
+          - target: aarch64-apple-ios
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - run: node --test mobile/media-session.test.cjs
+      - run: rustup target add ${{ matrix.target }}
+      - name: Configure Android C compiler
+        if: runner.os == 'Linux'
+        run: |
+          bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$bin/aarch64-linux-android26-clang"
+          echo "CC_aarch64_linux_android=$bin/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$bin/llvm-ar" >> "$GITHUB_ENV"
+      - name: Check embedded player without linking a device binary
+        run: cargo check --locked --manifest-path src-tauri/Cargo.toml -p neisora-player --features native-mpv --target ${{ matrix.target }}
