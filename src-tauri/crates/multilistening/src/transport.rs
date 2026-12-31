@@ -788,10 +788,16 @@ impl Guest {
                 let result =
                     guest_connection(&ep, &candidate, &name, &sender, &trace, direct_deadline)
                         .await;
-                if sender.borrow().connected {
+                // A completed session starts a new recovery incident. Counting
+                // its disconnect against the preceding dial attempts exhausts
+                // the budget immediately after a relay fallback or quick reset.
+                // Welcome alone is insufficient: require an authoritative state.
+                let established = {
+                    let state = sender.borrow();
+                    state.connected && state.sample.is_some()
+                };
+                if established {
                     deadline = Instant::now() + Duration::from_secs(35);
-                }
-                if sender.borrow().connected && started.elapsed() > Duration::from_secs(8) {
                     attempt = 0;
                 }
                 let error = result.err().unwrap_or(Error::Ended);
@@ -1253,6 +1259,31 @@ mod tests {
         wait(&mut first, |s| s.error == Some(Error::Ended)).await;
         g1.close().await;
         g2.close().await;
+    }
+    #[tokio::test]
+    async fn successful_sessions_get_fresh_recovery_budgets_even_after_quick_resets() {
+        let host = Host::create(&network(), "Host".into(), sample())
+            .await
+            .unwrap();
+        let guest = Guest::join(
+            &network(),
+            Invitation::parse(&host.invitation().unwrap()).unwrap(),
+            "Guest".into(),
+        )
+        .await
+        .unwrap();
+        let mut state = guest.state.clone();
+        wait(&mut state, |s| s.connected && s.sample.is_some()).await;
+        for _ in 0..4 {
+            for connection in host.data.connections.lock().unwrap().values() {
+                connection.close(0u32.into(), b"fixture reset");
+            }
+            wait(&mut state, |s| !s.connected).await;
+            wait(&mut state, |s| s.connected && s.sample.is_some()).await;
+            assert!(state.borrow().error.is_none());
+        }
+        guest.close().await;
+        host.close().await;
     }
     #[tokio::test]
     async fn capability_required_and_room_invitation_expires_with_host() {

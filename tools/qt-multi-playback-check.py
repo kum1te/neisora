@@ -1,7 +1,8 @@
 """Run two native Qt/libmpv clients with disposable profiles and synthetic audio.
 
-Requires a development build with neisora-qt/ui-fixtures. Connections use only
-loopback; no provider account, media URL or real music is involved. Invitations stay in memory
+Requires a development build with neisora-qt/ui-fixtures. The default run uses only
+loopback; an explicit external launcher can select real networking. No provider
+account, media URL or real music is involved. Invitations stay in memory
 and private temporary fixtures and are excluded from diagnostics.
 """
 import argparse
@@ -64,7 +65,7 @@ FIXTURE=r'''
             console.log("NEI_MULTI_STATE",JSON.stringify({
                 sequence:window.fixtureSequence,id:vm.current?.id || "",generation:vm.playbackGeneration,
                 position:vm.position || 0,volume:vm.volume,paused:!!vm.paused,active:!!vm.active,
-                role:vm.multi?.role || "idle",connected:!!vm.multi?.connected,
+                role:vm.multi?.role || "idle",connected:!!vm.multi?.connected,route:vm.multi?.route || "unknown",
                 members:vm.multi?.members?.length || 0,error:vm.multi?.error || "",
                 holding:!!vm.fixtureTransitionHeld,resolving:!!vm.resolving,suspended:!!vm.multi?.suspended
             }))
@@ -73,7 +74,39 @@ FIXTURE=r'''
 }
 '''
 
-def run(binary,root,check_sleep=False):
+def launch_peer(binary,profile,role,commands,audio,loopback=True):
+    profile.mkdir()
+    runtime=profile/'run';runtime.mkdir(mode=0o700)
+    qml=profile/'qml';shutil.copytree(ROOT/'src-tauri/crates/qt-shell/qml',qml)
+    main=qml/'Main.qml';code=main.read_text().rstrip()
+    fixture=FIXTURE.replace('__ROLE__',json.dumps(role)).replace('__COMMAND__',json.dumps(commands.as_uri()))
+    main.write_text(code[:-1]+fixture)
+    env=os.environ.copy()
+    for key in ('DISPLAY','WAYLAND_DISPLAY','DBUS_SESSION_BUS_ADDRESS','HYPRLAND_INSTANCE_SIGNATURE','PULSE_SERVER','XDG_CONFIG_DIRS'):
+        env.pop(key,None)
+    env.update(HOME=str(profile),XDG_CONFIG_HOME=str(profile/'config'),
+               XDG_DATA_HOME=str(profile/'data'),XDG_CACHE_HOME=str(profile/'cache'),
+               XDG_STATE_HOME=str(profile/'state'),XDG_RUNTIME_DIR=str(runtime),
+               QT_QPA_PLATFORM='offscreen',QT_QUICK_BACKEND='software',VESPER_MPV_AO='null',
+               PULSE_SERVER='unix:'+str(runtime/'unused'),QT_FORCE_STDERR_LOGGING='1',
+               QML_XHR_ALLOW_FILE_READ='1',NO_AT_BRIDGE='1',
+               HTTPS_PROXY='http://127.0.0.1:1',https_proxy='http://127.0.0.1:1',
+               ALL_PROXY='http://127.0.0.1:1',NO_PROXY='',no_proxy='')
+    # Provider HTTP stays blocked. iroh's explicit relay transport uses no
+    # environment proxy and exchanges only these synthetic room commands.
+    bus=profile/'bus.xml'
+    bus.write_text(f'<busconfig><type>session</type><listen>unix:tmpdir={runtime}</listen>'
+                   '<policy context="default"><allow send_destination="*" eavesdrop="true"/>'
+                   '<allow eavesdrop="true"/><allow own="*"/></policy></busconfig>')
+    proc=subprocess.Popen(['dbus-run-session','--config-file='+str(bus),'--',str(binary),*(['--multi-fixture-loopback'] if loopback else []),
+                           '--qml-dir',str(qml),'--multi-fixture-audio',str(audio)],
+                          env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True,
+                          start_new_session=True)
+    return proc
+
+
+def run(binary,root,check_sleep=False,remote_launch=None,external=False,report=None):
+    outcome={"schema":1,"passed":False,"external":external,"checks":[],"maxVerifiedSkewSeconds":0.0}
     commands=root/'commands.json'
     commands.write_text('{"sequence":0,"host":"prepare","guest":"prepare"}')
     commands.chmod(0o600)
@@ -87,33 +120,8 @@ def run(binary,root,check_sleep=False):
     invite=None
     logs=[]
     for role in ('host','guest'):
-        profile=root/role;profile.mkdir()
-        runtime=profile/'run';runtime.mkdir(mode=0o700)
-        qml=profile/'qml';shutil.copytree(ROOT/'src-tauri/crates/qt-shell/qml',qml)
-        main=qml/'Main.qml';code=main.read_text().rstrip()
-        fixture=FIXTURE.replace('__ROLE__',json.dumps(role)).replace('__COMMAND__',json.dumps(commands.as_uri()))
-        main.write_text(code[:-1]+fixture)
-        env=os.environ.copy()
-        for key in ('DISPLAY','WAYLAND_DISPLAY','DBUS_SESSION_BUS_ADDRESS','HYPRLAND_INSTANCE_SIGNATURE','PULSE_SERVER','XDG_CONFIG_DIRS'):
-            env.pop(key,None)
-        env.update(HOME=str(profile),XDG_CONFIG_HOME=str(profile/'config'),
-                   XDG_DATA_HOME=str(profile/'data'),XDG_CACHE_HOME=str(profile/'cache'),
-                   XDG_STATE_HOME=str(profile/'state'),XDG_RUNTIME_DIR=str(runtime),
-                   QT_QPA_PLATFORM='offscreen',QT_QUICK_BACKEND='software',VESPER_MPV_AO='null',
-                   PULSE_SERVER='unix:'+str(runtime/'unused'),QT_FORCE_STDERR_LOGGING='1',
-                   QML_XHR_ALLOW_FILE_READ='1',NO_AT_BRIDGE='1',
-                   HTTPS_PROXY='http://127.0.0.1:1',https_proxy='http://127.0.0.1:1',
-                   ALL_PROXY='http://127.0.0.1:1',NO_PROXY='',no_proxy='')
-        # Provider HTTP stays blocked. iroh's explicit relay transport uses no
-        # environment proxy and exchanges only these synthetic room commands.
-        bus=profile/'bus.xml'
-        bus.write_text(f'<busconfig><type>session</type><listen>unix:tmpdir={runtime}</listen>'
-                       '<policy context="default"><allow send_destination="*" eavesdrop="true"/>'
-                       '<allow eavesdrop="true"/><allow own="*"/></policy></busconfig>')
-        proc=subprocess.Popen(['dbus-run-session','--config-file='+str(bus),'--',str(binary),'--multi-fixture-loopback',
-                               '--qml-dir',str(qml),'--multi-fixture-audio',str(audio)],
-                              env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True,
-                              start_new_session=True)
+        proc=remote_launch(role) if remote_launch else None
+        if proc is None:proc=launch_peer(binary,root/role,role,commands,audio,not external)
         processes.append(proc);selector.register(proc.stderr,selectors.EVENT_READ,role)
     def wait(condition,label,limit=35):
         nonlocal invite
@@ -134,6 +142,7 @@ def run(binary,root,check_sleep=False):
             if any(p.poll() is not None for p in processes):
                 raise AssertionError(f'Native client exited during {label}: {logs}')
             if condition():
+                outcome['checks'].append({'name':label,'milliseconds':round((time.monotonic()-(deadline-limit))*1000)})
                 print(label+' passed',flush=True)
                 return
         raise AssertionError(f'{label} timed out: {snapshots}; {logs}')
@@ -142,11 +151,15 @@ def run(binary,root,check_sleep=False):
         nonlocal sequence
         sequence+=1
         data=dict(sequence=sequence,host=host,guest=guest,**extra)
+        for process in processes:
+            if hasattr(process,'control'):process.control(data)
         temp=commands.with_suffix('.tmp');temp.write_text(json.dumps(data));temp.chmod(0o600);temp.replace(commands)
     def aligned(paused=False):
         if not all(r in snapshots for r in ('host','guest')):return False
         h,g=snapshots['host'],snapshots['guest']
-        return h['active'] and g['active'] and h['paused']==g['paused']==paused and h['id']==g['id'] and abs(h['position']-g['position'])<.85
+        valid=h['active'] and g['active'] and h['paused']==g['paused']==paused and h['id']==g['id'] and abs(h['position']-g['position'])<.85
+        if valid:outcome['maxVerifiedSkewSeconds']=max(outcome['maxVerifiedSkewSeconds'],abs(h['position']-g['position']))
+        return valid
     try:
         wait(lambda:all(snapshots.get(r,{}).get('active') and snapshots[r]['position']>.4 for r in ('host','guest')),'Both embedded players opened synthetic audio')
         command(guest='personal-pause')
@@ -158,6 +171,9 @@ def run(binary,root,check_sleep=False):
         joining=time.monotonic()
         command(guest='join',invitation=invite)
         wait(lambda:aligned() and snapshots['guest']['role']=='guest' and snapshots['guest']['connected'],'Two native players synchronized')
+        if external:
+            wait(lambda:snapshots["guest"].get("route")=="direct","Direct internet route verified",10)
+            outcome["route"]="direct"
         assert time.monotonic()-joining<15,"joining must cancel an old transition before acquiring its gate"
         assert abs(snapshots['host']['volume']-73)<.1 and abs(snapshots['guest']['volume']-41)<.1
         command(host='disconnect')
@@ -193,15 +209,22 @@ def run(binary,root,check_sleep=False):
         command(guest='leave')
         wait(lambda:snapshots['guest']['role']=='idle' and snapshots['guest']['id']=='aaaaaaaaaa3' and snapshots['guest']['paused'] and abs(snapshots['guest']['position']-6)<.3,'Personal queue and paused position restored')
         assert abs(snapshots['guest']['volume']-41)<.1
+        outcome['passed']=True
         print('MultiListening native playback integration passed',flush=True)
     finally:
-        command(host='quit',guest='quit')
+        try:command(host='quit',guest='quit')
+        except (BrokenPipeError,OSError):pass
         for proc in processes:
             try:proc.wait(timeout=8)
             except subprocess.TimeoutExpired:
                 import signal
                 os.killpg(proc.pid,signal.SIGKILL);proc.wait()
         selector.close()
+        outcome.setdefault('route',snapshots.get('guest',{}).get('route','unknown'))
+        if report:
+            report.parent.mkdir(parents=True,exist_ok=True)
+            fd=os.open(report,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+            with os.fdopen(fd,'w') as stream:json.dump(outcome,stream,ensure_ascii=False,indent=2)
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)

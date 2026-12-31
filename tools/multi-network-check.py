@@ -16,6 +16,7 @@ import shlex
 import signal
 import subprocess
 import time
+import uuid
 
 STAGES=set('host_requested join_requested command_rejected settings invitation bind relay relay_ready invite_ready accept connect frame stream hello welcome first_state route retry synchronize worker local_queue local_stop restore suspend leave closed'.split())
 OUTCOMES=set('started ready failed waiting cancelled changed'.split())
@@ -124,6 +125,7 @@ def ssh_command(args):
     if args.known_hosts:
         command += ['-F','/dev/null','-o','StrictHostKeyChecking=yes',
                     '-o','UserKnownHostsFile='+str(args.known_hosts)]
+    if getattr(args,'ssh_control',None):command+=['-S',str(args.ssh_control)]
     return command+[args.remote]
 
 
@@ -133,12 +135,24 @@ def main(args):
     report = {'schema':1,'checks':[],'passed':False,'remote':bool(args.remote),
               'relaysAllowed':args.allow_relays,'hostSide':args.host_side}
     firewall_active = False
-    table = 'neisora_probe_'+str(os.getpid())
+    table = 'neisora_probe_'+uuid.uuid4().hex[:12]
     ssh = ssh_command(args) if args.remote else None
 
     def remote_run(command, data=None):
-        return subprocess.run(ssh+[shlex.join(command)],input=data,stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL,timeout=30,check=True).stdout
+        for attempt in range(3):
+            input_options={'input':data} if data is not None else {'stdin':subprocess.DEVNULL}
+            result=subprocess.run(ssh+[shlex.join(command)],**input_options,stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE,timeout=30)
+            if result.returncode!=255:break
+            time.sleep(.5)
+        if result.returncode:
+            text=result.stderr.lower()
+            reason=next((label for needle,label in [(b'file exists','exists'),(b'syntax error','syntax'),
+                (b'permission denied','permission'),(b'connection refused','refused'),
+                (b'connection reset','reset'),(b'timed out','timeout'),(b'no route','no_route')]
+                if needle in text),'unknown')
+            raise RuntimeError(f'remote_{command[0]}_exit_{result.returncode}_{reason}')
+        return result.stdout
 
     def firewall(enable):
         nonlocal firewall_active
@@ -147,8 +161,8 @@ def main(args):
             if uid==0:
                 raise RuntimeError('firewall tests require a dedicated non-root remote test user')
             rules=f'table inet {table} {{\n chain output {{\n type filter hook output priority -1; policy accept;\n meta skuid {uid} udp dport != 53 counter drop;\n }}\n}}\n'
-            remote_run(['nft','-f','-'],rules.encode())
             firewall_active = True
+            remote_run(['nft','-f','-'],rules.encode())
         else:
             counters=json.loads(remote_run(['nft','-j','list','table','inet',table]))
             packets=sum(expression['counter']['packets'] for item in counters['nftables'] for expression in item.get('rule',{}).get('expr',[]) if 'counter' in expression)
@@ -216,11 +230,11 @@ def main(args):
                 firewall(True)
                 wait(lambda:not guest.latest.get('state',{}).get('connected',True),'packet loss detected',35)
                 firewall(False)
-                wait(lambda:guest.latest.get('state',{}).get('connected'),'network recovered automatically',50)
-            else:
+                wait(lambda:guest.latest.get('state',{}).get('connected') and guest.latest.get('state',{}).get('snapshot') is not None,'network recovered automatically',50)
+            for reset in range(3):
                 host.send('disconnect')
-                wait(lambda:not guest.latest.get('state',{}).get('connected',True),'connection reset detected',15)
-                wait(lambda:guest.latest.get('state',{}).get('connected'),'connection reset recovered',40)
+                wait(lambda:not guest.latest.get('state',{}).get('connected',True),f'connection reset {reset+1} detected',15)
+                wait(lambda:guest.latest.get('state',{}).get('connected') and guest.latest.get('state',{}).get('snapshot') is not None,f'connection reset {reset+1} recovered',40)
             for sequence,generation,paused,position in [(2,1,True,12),(3,1,False,20),(4,2,True,5),(5,3,True,7)]:
                 snapshot={'sequence':sequence,'generation':generation,'track':{'id':'aaaaaaaaaa2' if generation>1 else 'aaaaaaaaaa1',
                           'title':'Synthetic fixture','artist':'Fixture','duration':120},'position':position,
@@ -274,6 +288,7 @@ if __name__=='__main__':
     parser.add_argument('--remote-run-as',default='neisora-test')
     parser.add_argument('--identity',type=Path)
     parser.add_argument('--known-hosts',type=Path)
+    parser.add_argument('--ssh-control',type=Path)
     parser.add_argument('--host-side',choices=['remote','local'],default='remote')
     parser.add_argument('--allow-relays',action='store_true')
     parser.add_argument('--block-remote-udp',action='store_true')

@@ -108,7 +108,7 @@ jobs:
           python3 tools/qt-multi-playback-check.py target/debug/neisora-qt
           python3 tools/update-https-check.py
       - name: Package disposable Linux network fixture
-        if: inputs.network_fixture && runner.os == 'Linux'
+        if: runner.os == 'Linux'
         run: |
           mkdir -p network-fixture
           cp target/debug/neisora-qt network-fixture/neisora-qt
@@ -117,7 +117,7 @@ jobs:
           printf '%s\n' 'Development-only binary. Use with the matching Qt 6.10.3 Linux runtime and disposable profiles.' > network-fixture/README.txt
           tar -czf neisora-linux-network-fixture.tar.gz -C network-fixture .
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: inputs.network_fixture && runner.os == 'Linux'
+        if: runner.os == 'Linux'
         with:
           name: neisora-linux-network-fixture
           path: neisora-linux-network-fixture.tar.gz
@@ -135,11 +135,11 @@ jobs:
         with:
           name: neisora-${{ matrix.platform }}
           path: |
-            neisora-2.1.0-alpha.6-*.tar.gz
-            neisora-2.1.0-alpha.6-*.exe
-            neisora-2.1.0-alpha.6-*.zip
-            neisora-2.1.0-alpha.6-*.AppImage
-            neisora-2.1.0-alpha.6-*.dmg
+            neisora-2.1.0-alpha.7-*.tar.gz
+            neisora-2.1.0-alpha.7-*.exe
+            neisora-2.1.0-alpha.7-*.zip
+            neisora-2.1.0-alpha.7-*.AppImage
+            neisora-2.1.0-alpha.7-*.dmg
           if-no-files-found: error
           compression-level: 0
           retention-days: 14

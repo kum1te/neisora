@@ -18,7 +18,7 @@ win = system == 'Windows'
 mac = system == 'Darwin'
 suffix = '.exe' if win else ''
 qt = Path(os.environ['QT_ROOT_DIR'])
-tag = 'neisora-2.1.0-alpha.6'
+tag = 'neisora-2.1.0-alpha.7'
 out = root / 'distribution'
 bundle = out / tag
 app = bundle / 'neisora.app'

@@ -1,4 +1,4 @@
-# neisora 2.1.0-alpha.6 · Qt Quick
+# neisora 2.1.0-alpha.7 · Qt Quick
 
 Use a native C++17 toolchain, CMake 3.21+, a shared Qt 6.10+ installation
 with Quick Controls, Multimedia and ShaderTools, Rust and matching libmpv.
