@@ -8,11 +8,17 @@ typealias Fields = [String: Any]
 
 struct Track: Identifiable {
     let id: String
+    let shareURL: URL?
     let title: String
     let artist: String
     let playable: Bool
     let song: Bool
     init(_ data: Fields) {
+        let video = data["id"] as? String ?? ""
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+        shareURL = data["source"] as? String != "local" && video.utf8.count == 11 &&
+            video.unicodeScalars.allSatisfy { allowed.contains($0) }
+            ? URL(string: "https://music.youtube.com/watch?v=" + video) : nil
         id = data["key"] as? String ?? ""
         title = data["title"] as? String ?? ""
         artist = data["subtitle"] as? String ?? ""

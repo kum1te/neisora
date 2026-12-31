@@ -268,6 +268,7 @@ public final class MainActivity extends Activity {
         LinearLayout options = box(LinearLayout.HORIZONTAL);
         flex(options,button("Повтор","Повтор",() -> choose(true)));
         flex(options,lyricsButton = button("Текст","Текст песни",this::toggleLyrics));
+        flex(options,button("↗","Поделиться треком",this::share));
         flex(options,button("Таймер","Таймер сна",() -> choose(false)));
         add(full,options,48);
         open(state != null && state.getBoolean("expanded"));
@@ -417,6 +418,22 @@ public final class MainActivity extends Activity {
             .setView(slider).setPositiveButton("Применить",(d,w) ->
                 app.command("volume","value",slider.getProgress()))
             .setNegativeButton("Отмена",null).show();
+    }
+
+    private void share() {
+        JSONObject track = app.current;
+        if (track == null || "local".equals(track.optString("source"))) {
+            app.notice("Для локального файла нет ссылки YouTube Music");
+            return;
+        }
+        String id = track.optString("id");
+        if (!id.matches("[A-Za-z0-9_-]{11}")) {
+            app.notice("Ссылка для этого трека недоступна");
+            return;
+        }
+        Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain")
+            .putExtra(Intent.EXTRA_TEXT,"https://music.youtube.com/watch?v="+id);
+        startActivity(Intent.createChooser(send,"Поделиться треком"));
     }
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);

@@ -202,6 +202,10 @@ private struct NowPlaying: View {
                     showingLyrics.toggle()
                 }
                 Spacer()
+                if let url = player.current?.shareURL {
+                    ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
+                    Spacer()
+                }
                 Menu("Таймер") {
                     Button("До конца трека") { player.send("sleep", ["mode":"track"]) }
                     Button("30 минут") { player.send("sleep", ["mode":"minutes","minutes":30]) }
