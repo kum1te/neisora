@@ -97,6 +97,7 @@ final class Player: ObservableObject {
     @Published var notice = ""
     @Published var position = 0.0
     @Published var duration = 0.0
+    @Published var volume = 70.0
     @Published var paused = true
     @Published var buffering = false
     @Published var more = false
@@ -316,6 +317,7 @@ final class Player: ObservableObject {
         if let value = patch["hasMore"] as? Bool { more = value }
         if let loaded = patch["localLoaded"] as? Int { more = loaded < (patch["localTotal"] as? Int ?? 0) }
         if let value = patch["duration"] as? Double { duration = value }
+        if let value = patch["volume"] as? Double { volume = value }
         if let value = patch["position"] as? Double { position = value }
         if let value = patch["buffering"] as? Bool { buffering = value }
         if let value = patch["paused"] as? Bool { paused = value }

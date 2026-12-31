@@ -116,6 +116,7 @@ private struct NowPlaying: View {
     @State private var showingLyrics = false
     @State private var target: Double?
     @State private var expected: UInt64 = 0
+    @State private var volume: Double?
 
     private var pull: some Gesture {
         DragGesture(minimumDistance: 16).onEnded { value in
@@ -178,6 +179,17 @@ private struct NowPlaying: View {
                 }
                 Button { player.play("next") } label: { Image(systemName: "forward.end.fill").frame(width: 48, height: 48) }
             }.font(.title)
+            HStack {
+                Image(systemName: "speaker.fill")
+                Slider(value: Binding(get: { volume ?? player.volume }, set: { volume = $0 }),
+                       in: 0...100, onEditingChanged: { editing in
+                    if !editing, let value = volume {
+                        player.send("volume", ["value":value])
+                        volume = nil
+                    }
+                }).accessibilityLabel("Громкость плеера")
+                Image(systemName: "speaker.wave.3.fill")
+            }
             HStack {
                 Menu("Повтор") {
                     Button("Выключить") { player.send("repeat-mode", ["mode":"off"]) }

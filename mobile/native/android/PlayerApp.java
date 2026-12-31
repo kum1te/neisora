@@ -38,6 +38,7 @@ public final class PlayerApp extends Application implements NativePlayer.Listene
     int index;
     long generation;
     double position, duration;
+    double volume = 70;
     boolean paused = true, buffering, more;
     MainActivity screen;
     PlaybackService service;
@@ -296,6 +297,7 @@ public final class PlayerApp extends Application implements NativePlayer.Listene
             position = state.optDouble("position", position);
             duration = state.optDouble("duration", duration);
             paused = state.optBoolean("paused", paused);
+            volume = state.optDouble("volume",volume);
             buffering = state.optBoolean("buffering", buffering);
         }
         if (screen != null) screen.render(rows);

@@ -76,6 +76,21 @@ The mobile command list deliberately excludes desktop login helpers. Mobile
 sign-in is not implemented. Device audio, interruption handling, background
 playback and real provider responses still need physical-device testing.
 
+## Account integration gap
+
+The shared Api currently authenticates with a YouTube cookie session through
+save_cookies_if_current and SAPISIDHASH headers. It has no OAuth access-token
+adapter. A Google Sign-In token cannot be passed to the existing cookie store.
+The desktop login helper is a separate executable and is not launched by the
+mobile command adapter.
+
+Google's OAuth policy prohibits authorization in developer-controlled embedded
+user agents. A mobile OAuth implementation must use the supported external
+authorization flow and a separately verified API adapter. Account credentials
+and API compatibility must be established before marking mobile sign-in ready.
+See [Google OAuth policies](https://developers.google.com/identity/protocols/oauth2/policies)
+and [installed-app authorization](https://developers.google.com/identity/protocols/oauth2/native-app).
+
 The Android 15 x86_64 emulator run used an empty AVD and silent WAVs.
 It covered clean installation, JNI initialization, the two player swipes,
 seek, next, natural EOF, background pause/resume, the Android document

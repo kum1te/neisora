@@ -396,6 +396,7 @@ public final class MainActivity extends Activity {
 
     private void navigation() {
         LinkedHashMap<String,Runnable> items = new LinkedHashMap<>();
+        items.put("Громкость плеера",this::volume);
         items.put("История прослушивания", () -> app.command("history"));
         items.put("Обновить страницу", () -> app.command("refresh"));
         items.put("Назад по страницам", () -> app.command("back"));
@@ -405,6 +406,17 @@ public final class MainActivity extends Activity {
             app.notice("Сканирование запрошено");
         });
         menu("Навигация",items);
+    }
+
+    private void volume() {
+        SeekBar slider = new SeekBar(this);
+        slider.setMax(100);
+        slider.setProgress((int)app.volume);
+        slider.setContentDescription("Громкость плеера");
+        new android.app.AlertDialog.Builder(this).setTitle("Громкость плеера")
+            .setView(slider).setPositiveButton("Применить",(d,w) ->
+                app.command("volume","value",slider.getProgress()))
+            .setNegativeButton("Отмена",null).show();
     }
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
