@@ -6,6 +6,29 @@ use serde_json::Value;
 #[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
 enum Command {
     Initialize,
+    MultiHost {
+        name: String,
+        #[serde(default)]
+        relays: String,
+    },
+    MultiJoin {
+        name: String,
+        invitation: String,
+        #[serde(default)]
+        relays: String,
+    },
+    MultiLeave,
+    MultiCopy,
+    MultiRemove {
+        id: String,
+    },
+    MultiResync,
+    #[cfg(feature = "ui-fixtures")]
+    MultiFixtureDisconnect,
+    #[cfg(any(debug_assertions, feature = "ui-fixtures"))]
+    MultiFixturePlay {
+        number: u64,
+    },
     UpdateCheck,
     UpdateCancel,
     UpdatePreferences {
@@ -292,6 +315,23 @@ pub(super) fn parse(raw: &[u8]) -> Option<(String, Value, Option<u64>)> {
     }
     let bounded = |s: &str, max| s.len() <= max && !s.chars().any(|c| c == '\0');
     let valid = match command {
+        Command::MultiHost { name, relays } => {
+            neisora_multilistening::protocol::text_valid(&name, 32) && bounded(&relays, 2048)
+        }
+        Command::MultiJoin {
+            name,
+            invitation,
+            relays,
+        } => {
+            neisora_multilistening::protocol::text_valid(&name, 32)
+                && bounded(&relays, 2048)
+                && bounded(&invitation, 8192)
+        }
+        Command::MultiRemove { id } => {
+            !id.is_empty() && id.len() <= 20 && id.bytes().all(|c| c.is_ascii_digit())
+        }
+        #[cfg(any(debug_assertions, feature = "ui-fixtures"))]
+        Command::MultiFixturePlay { number } => (1..=3).contains(&number),
         Command::UpdateDismiss { operation } => {
             matches!(operation.as_str(), "later" | "skip" | "mute")
         }
@@ -568,5 +608,22 @@ mod tests {
         let folder = url::Url::from_file_path(dir).unwrap();
         let command = serde_json::json!({"action":"add-folder","url":folder.as_str()});
         assert!(parse(command.to_string().as_bytes()).is_some());
+    }
+}
+
+#[cfg(test)]
+mod multi_tests {
+    use super::*;
+    #[test]
+    fn room_commands_are_explicit_and_bounded() {
+        assert!(parse(br#"{"action":"multi-host","name":"Host"}"#).is_some());
+        assert!(
+            parse(br#"{"action":"multi-host","name":"Host","url":"https://unexpected/"}"#)
+                .is_none()
+        );
+        assert!(parse(br#"{"action":"multi-remove","id":"../../x"}"#).is_none());
+        let oversized=serde_json::to_vec(&serde_json::json!({"action":"multi-join","name":"Guest","invitation":"a".repeat(8193)})).unwrap();
+        assert!(parse(&oversized).is_none());
+        assert!(parse(br#"{"action":"multi-remote-control","command":"pause"}"#).is_none());
     }
 }

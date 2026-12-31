@@ -321,6 +321,7 @@ public:
         if (event["type"] == "clipboard") {
             const auto field=event["stateField"].toString(),text=event["text"].toString();
             if(field=="shareCopied" && stateMap.value("shareUrl").toString()!=text)return;
+            if(field=="multiCopied" && stateMap.value("multi").toMap().value("invite").toString()!=text)return;
             if(field=="diagnosticsCopied" && stateMap.value("diagnostics").toString()!=text)return;
             auto *clipboard=QGuiApplication::clipboard();clipboard->setText(text);
             const bool copied=clipboard->ownsClipboard();

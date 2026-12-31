@@ -124,6 +124,30 @@ no redirects and no signed URLs/cookies in logs or persisted sessions. Sending a
 report is distinct from proving a recommendation change. Use the loopback TLS
 fixture instead of writing synthetic listens into a real account.
 
+## MultiListening
+
+Read [MULTILISTENING.md](MULTILISTENING.md). The room host is authoritative,
+but each participant resolves their own media and keeps local audio preferences.
+Never transmit cookies, signed media URLs, paths or audio. Do not persist room
+invitations, keys or tokens. Diagnostic export uses an explicit allowlist.
+
+The shared queue owner still owns guest playback. Guest EOF, failed loading,
+manual controls and the local banlist must not autonomously choose another room
+track. Keep the saved personal queue separate, restore it paused on leave, and
+never checkpoint room selections over it. Native sleep expiration and system
+pause suspend the follower until explicit resync. Keep local volume and EQ intact.
+
+Bind loads to both room and playback generations and cancel native initialization
+cooperatively. Do not abort a worker in the middle of native player initialization.
+Transport frame reads are not cancel safe: preserve the pending read across
+heartbeats and state notifications. Closing a room must stop its endpoint and
+workers without interrupting the host's ordinary playback.
+
+Run the transport suite and both Qt MultiListening checks. Development audio
+substitution and loopback transport require the ui-fixtures feature. Never ship
+that feature in a stable bundle. Public-relay tests are opt-in and do not replace
+testing between independent physical networks.
+
 ## Lyrics and interface behavior
 
 Plain text is a legitimate fallback. Word animation requires real word timestamps.

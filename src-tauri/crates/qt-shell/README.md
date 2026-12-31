@@ -1,4 +1,4 @@
-# neisora 2.1.0-alpha.3 · Qt Quick
+# neisora 2.1.0-alpha.4 · Qt Quick
 
 Use a native C++17 toolchain, CMake 3.21+, a shared Qt 6.10+ installation
 with Quick Controls, Multimedia and ShaderTools, Rust and matching libmpv.
@@ -46,3 +46,15 @@ tools/qt-appimage-container.sh release/neisora-qt.AppImage /path/to/disposable-r
 The rootless bubblewrap check expects a prepared distro tree with desktop
 libraries and fonts. It uses extraction, a disposable home, software rendering
 and null audio. Check FUSE and device output separately.
+
+## MultiListening checks
+
+The transport and native integration are described in [MULTILISTENING.md](../../../docs/MULTILISTENING.md).
+For the two-player synthetic check, build with the development-only feature:
+
+    cargo build --locked --features neisora-qt/ui-fixtures --manifest-path src-tauri/Cargo.toml -p neisora-qt
+    python3 tools/qt-multi-playback-check.py src-tauri/target/debug/neisora-qt
+
+The fixture uses isolated profiles, loopback QUIC and null audio. Add --sleep
+to exercise a real one-minute timer. Ordinary stable bundles must not enable
+ui-fixtures. Internet relay connectivity is tested separately and explicitly.

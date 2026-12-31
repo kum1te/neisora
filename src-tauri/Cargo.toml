@@ -8,6 +8,7 @@ members = [
     "crates/youtube-challenge",
     "crates/qt-shell",
     "crates/update-helper",
+    "crates/multilistening",
 ]
 
 [profile.release]

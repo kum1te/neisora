@@ -42,7 +42,8 @@ impl Drop for Reset<'_> {
     }
 }
 impl Backend {
-    async fn invalidate_account(&self) -> Result<(), String> {
+    async fn invalidate_account(self: &Arc<Self>) -> Result<(), String> {
+        self.clone().leave_multi().await;
         self.history_check.fetch_add(1, Ordering::AcqRel);
         *self.history_head.lock().unwrap() = None;
         self.player.diagnostics.clear();

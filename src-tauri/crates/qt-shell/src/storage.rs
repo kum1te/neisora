@@ -166,6 +166,9 @@ impl Backend {
         // Serialize both snapshot creation and the write. An old state event may
         // otherwise finish writing after a newer queue selection.
         let _guard = self.checkpoint_gate.lock().await;
+        if self.multi.is_guest() {
+            return Ok(());
+        }
         let snapshot = self.owner.shared_snapshot();
         let player = self.player.snapshot().await;
         if !self.owner.matches_snapshot(&snapshot) {

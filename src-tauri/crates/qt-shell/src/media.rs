@@ -117,6 +117,10 @@ impl Backend {
                         json!({"action":"toggle"})
                     }
                     Command::Pause => {
+                        if backend.multi.is_guest() {
+                            backend.multi.suspended.store(true,Ordering::Release);
+                            backend.multi.patch(json!({"suspended":true}));
+                        }
                         let _ = backend.player.control("pause".into(), None).await;
                         continue;
                     }

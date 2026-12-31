@@ -89,7 +89,8 @@ ApplicationWindow {
     property var sections: backend.sections
     property string page: "home"
     property string heading: Theme.t("Для тебя")
-    property bool modalOpen: statsDialog.showing || updateDialog.showing || equalizer.showing || playlistDialog.showing || shareDialog.showing || contentsDialog.showing || sleepDialog.showing || folderDialog.visible || expandedView.modalOpen || (settingsPage && settingsPage.modalOpen) || false
+    readonly property bool multiGuest:vm.multi?.role==="guest"
+    property bool modalOpen: multiDialog.showing || statsDialog.showing || updateDialog.showing || equalizer.showing || playlistDialog.showing || shareDialog.showing || contentsDialog.showing || sleepDialog.showing || folderDialog.visible || expandedView.modalOpen || (settingsPage && settingsPage.modalOpen) || false
     function hasInputFocus(item) {
         for(let focused=item;focused;focused=focused.parent) {
             if(focused instanceof TextInput || focused instanceof TextEdit || focused instanceof ControlsTemplate.AbstractButton || focused instanceof ControlsTemplate.ComboBox || focused instanceof ControlsTemplate.Slider || focused instanceof ControlsTemplate.SpinBox)return true
@@ -144,7 +145,7 @@ ApplicationWindow {
     function toggleLike(){if(!vm.authenticated){backend.command("settings");return}backend.command("like",{liked:!current.liked,id:current.id,generation:vm.playbackGeneration})}
     Connections {
         target: backend
-        function onWindowRequested(action) { if(action==="close-private") {window.expanded=false;statsDialog.close();shareDialog.close();playlistDialog.close();contentsDialog.close();sleepDialog.close()} else if(action==="sleep-saved")sleepDialog.close(); else if(action==="playlist-contents") {if(playlistDialog.showing && playlistDialog.item?.source==="choice")playlistDialog.close();contentsDialog.ensure().show()} else if(action==="playlist-contents-saved") contentsDialog.close(); else if(action==="playlist-saved") {if(playlistDialog.item?.source==="choice")contentsDialog.close();playlistDialog.close()} else if(action==="share-opened")shareDialog.close(); else if(action==="share") shareDialog.open(); else if(action==="quit") window.close(); else if(action==="raise") {if(window.visibility===Window.Minimized || !window.visible)window.showNormal();window.raise();window.requestActivate()} }
+        function onWindowRequested(action) { if(action==="close-private") {window.expanded=false;multiDialog.close();statsDialog.close();shareDialog.close();playlistDialog.close();contentsDialog.close();sleepDialog.close()} else if(action==="sleep-saved")sleepDialog.close(); else if(action==="playlist-contents") {if(playlistDialog.showing && playlistDialog.item?.source==="choice")playlistDialog.close();contentsDialog.ensure().show()} else if(action==="playlist-contents-saved") contentsDialog.close(); else if(action==="playlist-saved") {if(playlistDialog.item?.source==="choice")contentsDialog.close();playlistDialog.close()} else if(action==="share-opened")shareDialog.close(); else if(action==="share") shareDialog.open(); else if(action==="quit") window.close(); else if(action==="raise") {if(window.visibility===Window.Minimized || !window.visible)window.showNormal();window.raise();window.requestActivate()} }
         function onFeedReset() {window.dismissContextMenus();Qt.callLater(function() { feed.reset() }) }
         function onStateChanged() {
             let next = backend.state
@@ -169,7 +170,7 @@ ApplicationWindow {
     }
     Shortcut { sequence: "Alt+Left"; enabled: !window.modalOpen && !!window.vm.canGoBack; onActivated: backend.command("back") }
     Shortcut { sequence: "Alt+Right"; enabled: !window.modalOpen && !!window.vm.canGoForward; onActivated: backend.command("forward") }
-    Shortcut { sequences: ["Space","Shift+Space"]; autoRepeat:false; enabled: !window.typing && !!window.current.title; onActivated: backend.command("toggle") }
+    Shortcut { sequences: ["Space","Shift+Space"]; autoRepeat:false; enabled: !window.typing && !window.multiGuest && !!window.current.title; onActivated: backend.command("toggle") }
     function focusSearch(){
         if(queueOverlay)queueOpen=false
         search.forceActiveFocus(Qt.ShortcutFocusReason)
@@ -179,8 +180,8 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+F"; enabled:!window.modalOpen && !window.expanded; onActivated: window.focusSearch() }
     Shortcut { sequences: ["R","Shift+R"]; autoRepeat:false; enabled: !window.typing; onActivated: backend.command("repeat") }
     Shortcut { sequences: ["M","Shift+M"]; autoRepeat:false; enabled: !window.typing; onActivated: backend.command("volume", {value:window.vm.volume > 0 ? 0 : window.lastAudibleVolume}) }
-    Shortcut { sequences: ["Left","Shift+Left"]; enabled: !window.typing && !!window.vm.duration; onActivated: backend.command("seek", {value:Math.max(0,window.vm.position - 5),generation:String(window.vm.playbackGeneration || "0")}) }
-    Shortcut { sequences: ["Right","Shift+Right"]; enabled: !window.typing && !!window.vm.duration; onActivated: backend.command("seek", {value:Math.min(window.vm.duration,window.vm.position + 5),generation:String(window.vm.playbackGeneration || "0")}) }
+    Shortcut { sequences: ["Left","Shift+Left"]; enabled: !window.typing && !window.multiGuest && !!window.vm.duration; onActivated: backend.command("seek", {value:Math.max(0,window.vm.position - 5),generation:String(window.vm.playbackGeneration || "0")}) }
+    Shortcut { sequences: ["Right","Shift+Right"]; enabled: !window.typing && !window.multiGuest && !!window.vm.duration; onActivated: backend.command("seek", {value:Math.min(window.vm.duration,window.vm.position + 5),generation:String(window.vm.playbackGeneration || "0")}) }
     Shortcut { sequence: "Escape"; autoRepeat:false; enabled:!window.modalOpen && !window.contextMenu && !search.inputMethodComposing
         onActivated:{
             if(window.expanded)window.closeExpanded(Qt.ShortcutFocusReason)
@@ -306,6 +307,12 @@ ApplicationWindow {
             id:sidebarBottom
             x:sidebarNav.x;width:sidebarNav.width;spacing:16
             anchors.bottom:parent.bottom;anchors.bottomMargin:sidebar.bottomPadding
+            NavItem {
+                objectName:"multiNavigation";text:"MultiListening";glyph:"headphones"
+                count:(window.vm.multi?.role==="host" || window.multiGuest) ? (window.vm.multi?.members?.length || 0) : 0
+                selected:multiDialog.showing || (window.vm.multi?.role==="host") || window.multiGuest
+                onClicked:window.showMulti()
+            }
             UpdateBanner {
                 id:updateBanner;objectName:"updateBanner"
                 width:parent.width
@@ -356,7 +363,7 @@ ApplicationWindow {
                 Rectangle {visible:!window.mobile && !searchClear.visible;anchors.right:parent.right;anchors.rightMargin:12;anchors.verticalCenter:parent.verticalCenter;width:20;height:18;radius:4;color:"transparent";border.width:1;border.color:Qt.alpha(Theme.text,.05)
                     T {anchors.centerIn:parent;text:"↵";font.pixelSize:12;color:"#62636f"}
                 }
-                onAccepted:if(text.trim()){if(window.queueOverlay)window.queueOpen=false;backend.command("search",{query:text.trim()})}
+                onAccepted:if(text.trim()){if(window.queueOverlay)window.queueOpen=false;if(text.trim().startsWith("neisora://listen/"))multiDialog.ensure().joinLink(text.trim());else backend.command("search",{query:text.trim()})}
             }
             Item {
                 Layout.fillWidth:true;Layout.fillHeight:true
@@ -496,15 +503,15 @@ ApplicationWindow {
             x:window.mobile ? player.edgePadding : player.edgePadding+player.infoWidth+player.columnGap;y:window.mobile ? (parent.height+50+(window.compact ? 5 : 8)-height)/2 : (parent.height-height)/2
             width:window.mobile ? parent.width-player.edgePadding*2 : player.controlsWidth;columnSpacing:window.compact ? 9 : 15;rowSpacing:9
             RowLayout { Layout.alignment: Qt.AlignHCenter; spacing:window.compact ? 6 : window.mobile ? 12 : 17
-                IconButton {implicitWidth:window.mobile ? 28 : 24;implicitHeight:window.mobile ? 32 : 24;padding:0;iconSize:19;glyph:"shuffle";text:Theme.t("Перемешать");selected:!!window.vm.shuffled;selectedBackground:false;busy:!!window.vm.shuffleBusy;enabled:!window.vm.shuffleBusy && (window.vm.queueCount || 0) > 1 && !window.vm.dynamic; onClicked: backend.command("shuffle") }
-                IconButton {implicitWidth:window.mobile ? 28 : 24;implicitHeight:window.mobile ? 32 : 24;padding:0;iconSize:19;glyph: "previous"; text: Theme.t("Предыдущий трек"); enabled: !!window.current.title; onClicked: backend.command("previous") }
-                IconButton { objectName:"playToggle";prominent:true;brightenOnHover:true;implicitWidth:window.frosted ? (window.mobile ? 36 : 41) : 35;implicitHeight:implicitWidth;padding:0;iconSize:20; busy:!!window.vm.resolving || !!window.vm.buffering || !!window.vm.queueLoading; glyph: window.vm.paused || !window.vm.active ? "play-filled" : "pause-filled"; text: window.vm.paused || !window.vm.active ? Theme.t("Продолжить") : Theme.t("Пауза"); enabled: !!window.current.title && !window.vm.resolving && !window.vm.queueLoading; onClicked: backend.command("toggle") }
-                IconButton {implicitWidth:window.mobile ? 28 : 24;implicitHeight:window.mobile ? 32 : 24;padding:0;iconSize:19;glyph: "next"; text: Theme.t("Следующий трек"); enabled: !!window.current.title; onClicked: backend.command("next") }
-                IconButton {implicitWidth:window.mobile ? 28 : 24;implicitHeight:window.mobile ? 32 : 24;padding:0;iconSize:19;glyph:window.vm.repeat==="one" ? "repeat-one" : "repeat";enabled:!!window.current.title;selectedBackground:false;text: Theme.t("Повтор: ") + (window.vm.repeat || "off"); selected: window.vm.repeat !== "off"; onClicked: backend.command("repeat") }
+                IconButton {implicitWidth:window.mobile ? 28 : 24;implicitHeight:window.mobile ? 32 : 24;padding:0;iconSize:19;glyph:"shuffle";text:Theme.t("Перемешать");selected:!!window.vm.shuffled;selectedBackground:false;busy:!!window.vm.shuffleBusy;enabled:!window.multiGuest && !window.vm.shuffleBusy && (window.vm.queueCount || 0) > 1 && !window.vm.dynamic; onClicked: backend.command("shuffle") }
+                IconButton {implicitWidth:window.mobile ? 28 : 24;implicitHeight:window.mobile ? 32 : 24;padding:0;iconSize:19;glyph: "previous"; text: Theme.t("Предыдущий трек"); enabled: !window.multiGuest && !!window.current.title; onClicked: backend.command("previous") }
+                IconButton { objectName:"playToggle";prominent:true;brightenOnHover:true;implicitWidth:window.frosted ? (window.mobile ? 36 : 41) : 35;implicitHeight:implicitWidth;padding:0;iconSize:20; busy:!!window.vm.resolving || !!window.vm.buffering || !!window.vm.queueLoading; glyph: window.vm.paused || !window.vm.active ? "play-filled" : "pause-filled"; text: window.vm.paused || !window.vm.active ? Theme.t("Продолжить") : Theme.t("Пауза"); enabled: !window.multiGuest && !!window.current.title && !window.vm.resolving && !window.vm.queueLoading; onClicked: backend.command("toggle") }
+                IconButton {implicitWidth:window.mobile ? 28 : 24;implicitHeight:window.mobile ? 32 : 24;padding:0;iconSize:19;glyph: "next"; text: Theme.t("Следующий трек"); enabled: !window.multiGuest && !!window.current.title; onClicked: backend.command("next") }
+                IconButton {implicitWidth:window.mobile ? 28 : 24;implicitHeight:window.mobile ? 32 : 24;padding:0;iconSize:19;glyph:window.vm.repeat==="one" ? "repeat-one" : "repeat";enabled:!window.multiGuest && !!window.current.title;selectedBackground:false;text: Theme.t("Повтор: ") + (window.vm.repeat || "off"); selected: window.vm.repeat !== "off"; onClicked: backend.command("repeat") }
             }
             RowLayout { Layout.fillWidth: true; spacing:window.mobile ? 7 : 11
                 T {Layout.minimumWidth:25;text:window.time(window.vm.position);font.pixelSize:window.compact ? 9 : window.mobile ? 10 : 8;color:Theme.muted}
-                MusicSlider { objectName: "seekSlider";Accessible.name:Theme.t("Позиция трека"); Layout.fillWidth: true; from: 0; to: Math.max(1,window.vm.duration || 0); modelValue: window.vm.position || 0; enabled: (window.vm.duration || 0) > 0; editScope:String(window.vm.playbackGeneration || "0");onCommitted:(newValue,scope)=>backend.command("seek",{value:newValue,generation:scope}) }
+                MusicSlider { objectName: "seekSlider";Accessible.name:Theme.t("Позиция трека"); Layout.fillWidth: true; from: 0; to: Math.max(1,window.vm.duration || 0); modelValue: window.vm.position || 0; enabled: !window.multiGuest && (window.vm.duration || 0) > 0; editScope:String(window.vm.playbackGeneration || "0");onCommitted:(newValue,scope)=>backend.command("seek",{value:newValue,generation:scope}) }
                 T {Layout.minimumWidth:25;text:window.time(window.vm.duration);horizontalAlignment:Text.AlignRight;font.pixelSize:window.compact ? 9 : window.mobile ? 10 : 8;color:Theme.muted}
             }
         }
@@ -544,6 +551,7 @@ ApplicationWindow {
     ExpandedPlayer {id:expandedView;anchors.fill:parent;visible:window.expanded;app:window;z:3}
     }
     WindowResizeEdges {anchors.fill:parent;window:window;z:20;enabled:!window.modalOpen}
+    function showMulti(){multiDialog.open()}
     function showUpdates(){updateDialog.open()}
     function openEqualizer(){if(vm.eqProfiles)equalizer.open()}
     component DialogHost: Loader {
@@ -561,6 +569,7 @@ ApplicationWindow {
         }
         function close(){if(item)item.close()}
     }
+    DialogHost {id:multiDialog;sourceComponent:MultiListeningDialog {parent:window.contentItem}}
     DialogHost {id:updateDialog;sourceComponent:UpdateDialog {parent:window.contentItem}}
     DialogHost {id:equalizer;sourceComponent:EqualizerDialog {parent:window.contentItem}}
     DialogHost {id:statsDialog;sourceComponent:StatisticsDialog {parent:window.contentItem}}

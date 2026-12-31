@@ -62,7 +62,8 @@ impl Backend {
         error: &str,
         failures: usize,
     ) -> QueueAction {
-        if self.playback.load(Ordering::Acquire) != intent
+        if self.multi.is_guest()
+            || self.playback.load(Ordering::Acquire) != intent
             || self.api.session_generation() != account
             || !may_advance(error)
             || failures >= 3
@@ -322,6 +323,23 @@ impl Backend {
                     let automatic = request.automatic;
                     let requested_generation = request.generation;
                     let play = async move {
+                        #[cfg(any(debug_assertions, feature = "ui-fixtures"))]
+                        if let Some(path) = &self.multi_fixture {
+                            if id.starts_with("aaaaaaaaaa") {
+                                return self
+                                    .player
+                                    .play_local(
+                                        format!(
+                                            "local:{:040}",
+                                            id.as_bytes().last().copied().unwrap_or(0)
+                                        ),
+                                        path.clone(),
+                                        position,
+                                        automatic,
+                                    )
+                                    .await;
+                            }
+                        }
                         if local {
                             let path = self.local_music.resolve(&id)?;
                             self.player.play_local(id, path, position, automatic).await

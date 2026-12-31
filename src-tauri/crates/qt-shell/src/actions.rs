@@ -212,6 +212,7 @@ impl Backend {
                     "platform":std::env::consts::OS, "architecture":std::env::consts::ARCH,
                     "shell":"qt-quick", "audioEngine":"embedded-libmpv", "extractor":"native-rust",
                     "listening":self.player.listening.status(),
+                    "multiListening":self.multi.diagnostics(),
                     "authenticated":self.api.authenticated().await,
                     "queue":{
                         "count":view.queue.as_ref().map_or(0,|q|q.items.len()),

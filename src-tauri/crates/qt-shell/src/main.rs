@@ -11,6 +11,7 @@ mod local;
 mod lyrics;
 #[cfg(target_os = "linux")]
 mod media;
+mod multi;
 mod playback;
 mod playlist_contents;
 mod playlists;
@@ -128,6 +129,9 @@ impl Catalog {
     }
 }
 struct Backend {
+    multi: multi::Multi,
+    #[cfg(any(debug_assertions, feature = "ui-fixtures"))]
+    multi_fixture: Option<PathBuf>,
     updates: Arc<updates::Updates>,
     api: Api,
     player: Arc<Player>,
@@ -235,6 +239,7 @@ impl Backend {
         let snapshot = self.media_queue();
         #[cfg(not(target_os = "linux"))]
         let snapshot = self.owner.shared_snapshot();
+        self.multi.queue(&snapshot);
         let generation = snapshot.queue_generation.to_string();
         let can_undo = self
             .queue_undo
@@ -329,6 +334,30 @@ impl Backend {
         intent: u64,
     ) -> Result<(), String> {
         match action.as_str() {
+            #[cfg(feature = "ui-fixtures")]
+            "multi-fixture-disconnect" if self.multi_fixture.is_some() => {
+                if let Some(host) = self.multi.host() {
+                    host.disconnect_fixture();
+                }
+                return Ok(());
+            }
+            #[cfg(any(debug_assertions, feature = "ui-fixtures"))]
+            "multi-fixture-play" if self.multi_fixture.is_some() => {
+                let number = args["number"]
+                    .as_u64()
+                    .filter(|n| (1..=3).contains(n))
+                    .ok_or("Некорректный тестовый трек")?;
+                let item:Item=serde_json::from_value(json!({"id":format!("aaaaaaaaaa{number}"),"title":format!("Synthetic {number}"),"subtitle":"Synthetic fixture","duration":"0:30","image":"","kind":"song","endpoint":{"watchEndpoint":{"videoId":format!("aaaaaaaaaa{number}")}},"play":null,"selected":true})).map_err(|_|"Некорректный тестовый трек")?;
+                if let Some(request) = self.owner.replace(self.single_queue(item, false)) {
+                    self.execute(QueueAction::Play(Box::new(request)), intent)
+                        .await?;
+                }
+                return Ok(());
+            }
+            "multi-host" | "multi-join" | "multi-leave" | "multi-copy" | "multi-remove"
+            | "multi-resync" => {
+                return self.multi_command(&action, &args).await;
+            }
             "update-check" | "update-preferences" | "update-dismiss" | "update-cancel"
             | "update-install" => {
                 return self.update_command(&action, &args).await;
@@ -415,6 +444,7 @@ impl Backend {
                 return Ok(());
             }
             "initialize" => {
+                self.multi.publish();
                 self.discord.publish();
                 state(json!({"language":if self.api.english(){"en"}else{"ru"}}));
                 self.settings_state().await?;
@@ -832,6 +862,18 @@ extern "C" fn dispatch(data: *const c_char, length: usize) {
         return;
     }
     args["_account"] = json!(account.to_string());
+    if this.multi.is_guest() && multi::changes_playback(&action) {
+        state(
+            json!({"notice":"Воспроизведением управляет ведущий. Выйди из комнаты, чтобы включить свою музыку."}),
+        );
+        return;
+    }
+    if matches!(action.as_str(), "multi-host" | "multi-join" | "multi-leave") {
+        let request = this.multi.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        args["_multi"] = json!(request);
+        this.multi.changed.notify_waiters();
+    }
+
     if this.account_reset.load(Ordering::Acquire) && action != "cancel-login" && action != "logout"
     {
         return;
@@ -883,7 +925,7 @@ extern "C" fn dispatch(data: *const c_char, length: usize) {
     );
     let is_play = matches!(
         action.as_str(),
-        "play" | "select" | "next" | "stop" | "smoke-play" | "smoke-remote"
+        "play" | "select" | "next" | "stop" | "smoke-play" | "smoke-remote" | "multi-fixture-play"
     ) || (action == "previous" && this.owner.can_previous())
         || (action == "enqueue" && !this.owner.has_queue());
     if is_feed {
@@ -1079,6 +1121,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_default();
     let production_profile = args.iter().any(|arg| arg == "--production-profile");
     let check_package = args.iter().any(|arg| arg == "--check-package");
+    if args.iter().any(|arg| arg == "--multi-fixture-loopback") && !cfg!(feature = "ui-fixtures") {
+        return Err(
+            "Loopback MultiListening fixtures require the ui-fixtures build feature".into(),
+        );
+    }
     if check_package && (production_profile || !capture.is_empty()) {
         return Err("Use --check-package only with a disposable preview profile".into());
     }
@@ -1195,6 +1242,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Некорректный публичный ID".into());
     }
     let this = Arc::new(Backend {
+        multi: multi::Multi::new(&directory),
+        #[cfg(any(debug_assertions, feature = "ui-fixtures"))]
+        multi_fixture: if !production_profile {
+            args.iter()
+                .position(|a| a == "--multi-fixture-audio")
+                .and_then(|i| args.get(i + 1))
+                .map(PathBuf::from)
+        } else {
+            None
+        },
         updates: updates::Updates::new(directory.clone()),
         bans: Mutex::new(bans::List::load(&directory)?),
         api,
@@ -1337,6 +1394,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         eprintln!("Qt smoke: embedded player active with advancing position");
                         smoke_reported = true;
                     }
+                    event_backend.multi.sample(&view, &value);
                     let item = view
                         .queue
                         .as_ref()
@@ -1369,6 +1427,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                 }
                 PlayerEvent::TrackEnded { generation } => {
+                    if event_backend.multi.is_guest() {
+                        continue;
+                    }
                     let intent = event_backend.playback.load(Ordering::Acquire);
                     let backend = event_backend.clone();
                     tokio::spawn(async move {
@@ -1414,6 +1475,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 PlayerEvent::SleepTimerState(timer) => state(json!({"sleep":timer})),
                 PlayerEvent::SleepTimerFired => {
+                    if event_backend.multi.is_guest() {
+                        event_backend.multi.suspended.store(true, Ordering::Release);
+                        event_backend.multi.patch(json!({"suspended":true}));
+                    }
                     // Expiration can cancel extraction before an audio entry is
                     // bound to the owner. Its notice belongs to the timer event,
                     // while playback changes still require the bound generation.
@@ -1449,6 +1514,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let result = unsafe { neisora_qt_run(dispatch, capture.as_ptr(), qml.as_ptr(), check_package) };
     this.login_cancel.send_replace(true);
+    runtime.block_on(this.clone().leave_multi());
     audio_worker.abort();
     *this.prefetch.lock().unwrap() = prefetch::Slot::default();
     let _ = runtime.block_on(this.save_checkpoint());
