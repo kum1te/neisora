@@ -150,7 +150,7 @@ impl Network {
         };
         b = b.relay_mode(mode);
         #[cfg(any(test, feature = "test-utils"))]
-        if self.relay_only {
+        if self.relay_only && self.allow_relays {
             b = b.clear_ip_transports();
         }
         match timeout(Duration::from_secs(12), b.bind()).await {
