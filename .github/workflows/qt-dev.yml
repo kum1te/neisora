@@ -4,6 +4,10 @@ on:
     branches: [dev]
   workflow_dispatch:
     inputs:
+      network_fixture:
+        description: Build Linux development peer for disposable network checks
+        type: boolean
+        default: false
       probe_relay:
         description: Probe public relay connectivity with synthetic peers
         type: boolean
@@ -32,7 +36,7 @@ jobs:
       fail-fast: false
       matrix:
         include: >-
-          ${{ fromJSON(inputs.linux_only
+          ${{ fromJSON((inputs.linux_only || inputs.network_fixture)
             && '[{"platform":"linux-x64","runner":"ubuntu-22.04","arch":"linux_gcc_64"}]'
             || inputs.windows_only
             && '[{"platform":"windows-x64","runner":"windows-2022","arch":"win64_msvc2022_64"}]'
@@ -103,11 +107,31 @@ jobs:
           python3 tools/qt-multi-check.py target/debug/neisora-qt
           python3 tools/qt-multi-playback-check.py target/debug/neisora-qt
           python3 tools/update-https-check.py
+      - name: Package disposable Linux network fixture
+        if: inputs.network_fixture && runner.os == 'Linux'
+        run: |
+          mkdir -p network-fixture
+          cp target/debug/neisora-qt network-fixture/neisora-qt
+          patchelf --set-rpath '$ORIGIN/lib' network-fixture/neisora-qt
+          git rev-parse HEAD > network-fixture/BUILD.txt
+          printf '%s\n' 'Development-only binary. Use with the matching Qt 6.10.3 Linux runtime and disposable profiles.' > network-fixture/README.txt
+          tar -czf neisora-linux-network-fixture.tar.gz -C network-fixture .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: inputs.network_fixture && runner.os == 'Linux'
+        with:
+          name: neisora-linux-network-fixture
+          path: neisora-linux-network-fixture.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
       - name: Build optimized release binaries
+        if: ${{ !inputs.network_fixture }}
         run: cargo build --release --locked --features neisora-qt/stable --manifest-path src-tauri/Cargo.toml -p neisora-qt -p neisora-login -p neisora-update
       - name: Deploy runtime and check packaged startup
+        if: ${{ !inputs.network_fixture }}
         run: python tools/qt-package.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !inputs.network_fixture }}
         with:
           name: neisora-${{ matrix.platform }}
           path: |

@@ -134,6 +134,8 @@ struct Backend {
     logs: diagnostic_log::Logs,
     #[cfg(any(debug_assertions, feature = "ui-fixtures"))]
     multi_fixture: Option<PathBuf>,
+    #[cfg(feature = "ui-fixtures")]
+    multi_loopback: bool,
     updates: Arc<updates::Updates>,
     api: Api,
     player: Arc<Player>,
@@ -1283,6 +1285,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             None
         },
+        #[cfg(feature = "ui-fixtures")]
+        multi_loopback: !production_profile && args.iter().any(|a| a == "--multi-fixture-loopback"),
         updates: updates::Updates::new(directory.clone()),
         bans: Mutex::new(bans::List::load(&directory)?),
         api,

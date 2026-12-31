@@ -340,7 +340,7 @@ impl Backend {
             ..preferences.network()
         };
         #[cfg(feature = "ui-fixtures")]
-        let network = if self.multi_fixture.is_some() {
+        let network = if self.multi_loopback {
             Network {
                 loopback: true,
                 ..network
