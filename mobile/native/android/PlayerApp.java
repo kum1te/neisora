@@ -63,6 +63,10 @@ public final class PlayerApp extends Application implements NativePlayer.Listene
     }
 
     private Runnable pendingPlayback;
+    void interruptPlayback() {
+        pendingPlayback = null;
+        command("stop");
+    }
     void play(String action, Object... pairs) {
         if ("toggle".equals(action) && !paused && !buffering) {
             command("toggle");

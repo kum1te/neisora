@@ -113,6 +113,7 @@ final class Player: ObservableObject {
     private var account: UInt64 = 0
     private var view: UInt64 = 0
     private var upcoming: [Track]?
+    private var upcomingState: Fields?
     private var local: [Track]?
     private(set) var queueID = ""
     private var nextQueueID = ""
@@ -206,16 +207,17 @@ final class Player: ObservableObject {
 
     func apply(_ event: Fields) {
         let type = event["type"] as? String ?? ""
-        let patch = type == "playback" ? event : event["state"] as? Fields ?? [:]
+        var patch = type == "playback" ? event : event["state"] as? Fields ?? [:]
         let user = UInt64(event["accountGeneration"] as? String ?? "") ?? account
         let request = UInt64(event["viewGeneration"] as? String ?? "") ?? view
         let token = UInt64(event[type == "playback" ? "generation" : "playbackGeneration"] as? String ?? "") ?? generation
         guard user >= account, request >= view, token >= generation else { return }
-        if user != account { account = user; local = nil; upcoming = nil }
+        if user != account { account = user; local = nil; upcoming = nil; upcomingState = nil }
         if request != view { view = request; local = nil }
         if token != generation {
             generation = token
             upcoming = nil
+            upcomingState = nil
             position = 0
             duration = 0
             cover = nil
@@ -233,10 +235,18 @@ final class Player: ObservableObject {
         case "queue-start":
             nextQueueID = patch["queueGeneration"] as? String ?? ""
             upcoming = []
-        case "queue-chunk": upcoming?.append(contentsOf: tracks(event["items"]))
+            upcomingState = patch
+            return
+        case "queue-chunk":
+            upcoming?.append(contentsOf: tracks(event["items"]))
+            return
         case "queue-end":
-            if let items = upcoming { queue = items; queueID = nextQueueID }
+            guard let items = upcoming, let snapshot = upcomingState else { return }
+            queue = items
+            queueID = nextQueueID
+            patch = snapshot
             upcoming = nil
+            upcomingState = nil
         case "library-start": local = event["append"] as? Bool == true ? library : []
         case "library-chunk": local?.append(contentsOf: tracks(event["items"]))
         case "library-end":

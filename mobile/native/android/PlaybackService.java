@@ -25,7 +25,8 @@ public final class PlaybackService extends Service {
         }
     };
     private void pause() {
-        if (!app.paused || app.buffering) app.command("stop");
+        // A dispatched load may not have published buffering yet.
+        app.interruptPlayback();
         releaseFocus();
     }
     private void releaseFocus() {
