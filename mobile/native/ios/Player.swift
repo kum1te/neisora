@@ -11,11 +11,14 @@ struct Track: Identifiable {
     let title: String
     let artist: String
     let playable: Bool
+    let song: Bool
     init(_ data: Fields) {
         id = data["key"] as? String ?? ""
         title = data["title"] as? String ?? ""
         artist = data["subtitle"] as? String ?? ""
-        playable = data["opensPlayback"] as? Bool == true || data["kind"] as? String == "song"
+        let isSong = data["kind"] as? String == "song"
+        song = isSong
+        playable = data["opensPlayback"] as? Bool == true || isSong
     }
 }
 
@@ -98,12 +101,20 @@ final class Player: ObservableObject {
     @Published var buffering = false
     @Published var more = false
     @Published var selected = 0
-    private(set) var generation: UInt64 = 0
+    @Published private(set) var generation: UInt64 = 0
+    @Published var timedLines: [(time: Double, text: String)] = []
+    @Published var plain = ""
+    @Published var lyricStatus = ""
+    @Published var lyricOffset = 0.0
+    @Published var dynamic = false
+    @Published var canUndo = false
+    @Published var queueMore = false
+    @Published var shuffled = false
     private var account: UInt64 = 0
     private var view: UInt64 = 0
     private var upcoming: [Track]?
     private var local: [Track]?
-    private var queueID = ""
+    private(set) var queueID = ""
     private var nextQueueID = ""
     private var root: URL?
     private let imports = DispatchQueue(label: "neisora.import")
@@ -140,6 +151,21 @@ final class Player: ObservableObject {
 
     func select(_ index: Int) {
         play("select", ["index": index, "generation": queueID])
+    }
+
+    func enqueue(_ track: Track, next: Bool) {
+        let args: Fields = ["key":track.id,"next":next]
+        if queue.isEmpty { play("enqueue", args) } else { send("enqueue", args) }
+    }
+
+    var activeLine: Int {
+        var low = 0, high = timedLines.count
+        while low < high {
+            let mid = (low+high)/2
+            if timedLines[mid].time <= position-lyricOffset+0.08 { low = mid+1 }
+            else { high = mid }
+        }
+        return low-1
     }
 
     func seek(_ target: Double, generation expected: UInt64) {
@@ -195,6 +221,10 @@ final class Player: ObservableObject {
             cover = nil
             coverKey = ""
             coverRank = 0
+            timedLines = []
+            plain = ""
+            lyricStatus = ""
+            lyricOffset = 0
         }
         switch type {
         case "artwork":
@@ -226,6 +256,21 @@ final class Player: ObservableObject {
             }
         }
         if let value = patch["queueIndex"] as? Int { selected = value }
+        if let value = patch["dynamic"] as? Bool { dynamic = value }
+        if let value = patch["shuffled"] as? Bool { shuffled = value }
+        if let value = patch["canUndoQueue"] as? Bool { canUndo = value }
+        if let value = patch["queueHasMore"] as? Bool { queueMore = value }
+        if let value = patch["lyricsStatus"] as? String { lyricStatus = value }
+        if let value = patch["lyricsOffset"] as? Double { lyricOffset = value }
+        if let raw = patch["lyrics"] {
+            let lyrics = raw as? Fields ?? [:]
+            plain = lyrics["plain"] as? String ?? ""
+            let lines = lyrics["lines"] as? [Fields] ?? []
+            timedLines = lyrics["synced"] as? Bool == true ? lines.compactMap { line in
+                guard let time = line["time"] as? Double, let text = line["text"] as? String else { return nil }
+                return (time, text)
+            } : []
+        }
         if let value = patch["page"] as? String { page = value }
         if let value = patch["title"] as? String { heading = value }
         if let value = patch["status"] as? String { status = value }
@@ -244,11 +289,14 @@ final class Player: ObservableObject {
 
     func importDocuments(_ urls: [URL]) {
         guard let folder = root?.appendingPathComponent("Music", isDirectory: true) else { return }
+        guard urls.count <= 100 else { notice = "Выберите до 100 файлов"; return }
         send("local")
         imports.async {
             let manager = FileManager.default
-            var count = 0
-            for source in urls.prefix(100) {
+            let lyrics = urls.filter { $0.pathExtension.lowercased() == "lrc" }
+            let audio = urls.filter { $0.pathExtension.lowercased() != "lrc" }
+            var count = 0, paired = 0
+            for source in audio {
                 guard source.isFileURL, source.startAccessingSecurityScopedResource() else { continue }
                 defer { source.stopAccessingSecurityScopedResource() }
                 do {
@@ -258,7 +306,8 @@ final class Player: ObservableObject {
                     let info = try source.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
                     guard info.isRegularFile == true, let size = info.fileSize, size > 0, size <= 536870912 else { continue }
                     var target = folder.appendingPathComponent(source.lastPathComponent)
-                    if manager.fileExists(atPath: target.path) {
+                    if manager.fileExists(atPath: target.path) ||
+                        manager.fileExists(atPath: target.deletingPathExtension().appendingPathExtension("lrc").path) {
                         target = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
                     }
                     let temp = folder.appendingPathComponent(UUID().uuidString + ".part")
@@ -266,9 +315,23 @@ final class Player: ObservableObject {
                     try manager.copyItem(at: source, to: temp)
                     try manager.moveItem(at: temp, to: target)
                     count += 1
+                    let matches = lyrics.filter {
+                        $0.deletingPathExtension().lastPathComponent == source.deletingPathExtension().lastPathComponent
+                    }
+                    guard matches.count == 1, let lrc = matches.first, lrc.isFileURL,
+                          lrc.startAccessingSecurityScopedResource() else { continue }
+                    defer { lrc.stopAccessingSecurityScopedResource() }
+                    let handle = try FileHandle(forReadingFrom: lrc)
+                    defer { try? handle.close() }
+                    guard let data = try handle.read(upToCount: 524289), data.count <= 524288,
+                          !data.isEmpty, String(data: data, encoding: .utf8) != nil else { continue }
+                    try data.write(to: target.deletingPathExtension().appendingPathExtension("lrc"),
+                                   options: .withoutOverwriting)
+                    paired += 1
                 } catch { continue }
             }
-            let message = "Добавлено треков: \(count) из \(urls.count)"
+            let message = "Добавлено треков: \(count) из \(audio.count)" +
+                (lyrics.isEmpty ? "" : ". Текстов: \(paired)")
             DispatchQueue.main.async {
                 self.send("scan-local")
                 self.notice = message

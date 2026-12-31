@@ -51,8 +51,9 @@ private struct Library: View {
                             } else { player.send("browse", ["key": track.id]) }
                         } label: { LabelPair(track: track) }
                         .contextMenu {
-                            if track.playable {
-                                Button("В очередь") { player.send("enqueue", ["key": track.id]) }
+                            if track.song {
+                                Button("Слушать следующим") { player.enqueue(track, next: true) }
+                                Button("В конец очереди") { player.enqueue(track, next: false) }
                             }
                         }
                     }
@@ -89,7 +90,7 @@ private struct Library: View {
             .navigationTitle("neisora").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button { importing = true } label: { Label("Файлы", systemImage: "plus") } }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.audio, UTType(filenameExtension: "lrc") ?? .plainText], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { player.importDocuments(urls) }
         }
         .fullScreenCover(isPresented: $expanded) { NowPlaying(player: player) }
@@ -103,6 +104,7 @@ private struct NowPlaying: View {
     @ObservedObject var player: Player
     @Environment(\.dismiss) private var dismiss
     @State private var showingQueue = false
+    @State private var showingLyrics = false
     @State private var target: Double?
     @State private var expected: UInt64 = 0
 
@@ -124,17 +126,12 @@ private struct NowPlaying: View {
                 Spacer()
                 Text("Сейчас играет").bold()
                 Spacer()
-                Button { showingQueue.toggle() } label: { Image(systemName: "list.bullet").frame(width: 44, height: 44) }
+                Button { showingLyrics = false; showingQueue.toggle() } label: { Image(systemName: "list.bullet").frame(width: 44, height: 44) }
             }.contentShape(Rectangle()).simultaneousGesture(pull)
             if showingQueue {
-                List(player.queue.indices, id: \.self) { i in
-                    Button { player.select(i); showingQueue = false } label: {
-                        HStack {
-                            if i == player.selected { Image(systemName: "waveform") }
-                            LabelPair(track: player.queue[i])
-                        }
-                    }
-                }.listStyle(.plain)
+                QueueView(player: player) { showingQueue = false }
+            } else if showingLyrics {
+                LyricsView(player: player)
             } else if let cover = player.cover {
                 Image(uiImage: cover).resizable().scaledToFit()
                     .clipShape(RoundedRectangle(cornerRadius: 26)).gesture(pull)
@@ -177,6 +174,11 @@ private struct NowPlaying: View {
                     Button("Выключить") { player.send("repeat-mode", ["mode":"off"]) }
                     Button("Один трек") { player.send("repeat-mode", ["mode":"one"]) }
                     Button("Всю очередь") { player.send("repeat-mode", ["mode":"all"]) }
+                }
+                Spacer()
+                Button(showingLyrics ? "Обложка" : "Текст") {
+                    showingQueue = false
+                    showingLyrics.toggle()
                 }
                 Spacer()
                 Menu("Таймер") {

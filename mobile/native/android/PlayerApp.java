@@ -23,6 +23,12 @@ public final class PlayerApp extends Application implements NativePlayer.Listene
     private ArrayList<JSONObject> pendingQueue, pendingLibrary;
     private long queuePlayback, view, account;
     private String pendingGeneration;
+    private JSONObject pendingQueueState;
+    boolean dynamic, canUndo, queueMore, shuffled;
+    JSONObject lyrics;
+    String lyricStatus = "";
+    boolean lyricsLoading;
+    double lyricOffset;
     String queueGeneration = "", title = "neisora", status = "", page = "local";
     JSONObject current;
     Bitmap cover;
@@ -168,6 +174,10 @@ public final class PlayerApp extends Application implements NativePlayer.Listene
             image = "";
             coverRank = 0;
             playerStatus = "";
+            lyrics = null;
+            lyricStatus = "";
+            lyricsLoading = false;
+            lyricOffset = 0;
             pendingQueue = null;
             position = duration = 0;
             paused = true;
@@ -195,7 +205,8 @@ public final class PlayerApp extends Application implements NativePlayer.Listene
                 pendingQueue = new ArrayList<>();
                 queuePlayback = playback;
                 pendingGeneration = state.optString("queueGeneration");
-                break;
+                pendingQueueState = state;
+                return;
             case "queue-chunk":
                 if (pendingQueue != null) append(pendingQueue, event.optJSONArray("items"));
                 return;
@@ -205,6 +216,8 @@ public final class PlayerApp extends Application implements NativePlayer.Listene
                 queue.addAll(pendingQueue);
                 pendingQueue = null;
                 queueGeneration = pendingGeneration;
+                state = pendingQueueState;
+                pendingQueueState = null;
                 rows = true;
                 break;
             case "append-sections":
@@ -213,6 +226,14 @@ public final class PlayerApp extends Application implements NativePlayer.Listene
                 break;
         }
         if (state != null) {
+            dynamic = state.optBoolean("dynamic",dynamic);
+            canUndo = state.optBoolean("canUndoQueue",canUndo);
+            queueMore = state.optBoolean("queueHasMore",queueMore);
+            shuffled = state.optBoolean("shuffled",shuffled);
+            if (state.has("lyrics")) lyrics = state.optJSONObject("lyrics");
+            lyricStatus = state.optString("lyricsStatus",lyricStatus);
+            lyricsLoading = state.optBoolean("lyricsLoading",lyricsLoading);
+            lyricOffset = state.optDouble("lyricsOffset",lyricOffset);
             if (state.has("current")) {
                 current = state.optJSONObject("current");
                 String key = current == null ? "" : current.optString("image");

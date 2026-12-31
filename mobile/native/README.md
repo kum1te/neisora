@@ -67,6 +67,11 @@ the backend after shutdown.
 
 The native UIs copy selected files into private Music storage and leave the
 originals intact. Imports are limited to 100 files per batch, 512 MiB each.
+To import timed lyrics, select the audio file and a UTF-8 .lrc with the
+same stem in one batch. The sidecar limit is 512 KiB. Tap a timed line to
+seek or use the half-second adjustment controls. Plain text stays untimed.
+Long-press a song to enqueue it, or an upcoming row to move or remove it.
+The native queue owner checks the displayed generation before editing.
 The mobile command list deliberately excludes desktop login helpers. Mobile
 sign-in is not implemented. Device audio, interruption handling, background
 playback and real provider responses still need physical-device testing.
@@ -75,6 +80,8 @@ The Android 15 x86_64 emulator run used an empty AVD and silent WAVs.
 It covered clean installation, JNI initialization, the two player swipes,
 seek, next, natural EOF, background pause/resume, the Android document
 picker and paused session restoration. A signed-out search returned catalog
-metadata. No online track was played. ARM64 package verification checks
+metadata. The expanded run also covered LRC import, timing adjustment,
+line seeking, manual duplicates, queue movement and undo.
+No online track was played. ARM64 package verification checks
 the signature, alignment and libraries only. iOS compilation and runtime
 behavior remain unverified.

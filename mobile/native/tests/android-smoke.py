@@ -54,6 +54,12 @@ def tap(label):
     shell("input", "tap", str((x + right)//2), str((y + bottom)//2))
 
 
+def hold(label):
+    x, y, right, bottom = bounds(label)
+    point = [str((x + right)//2), str((y + bottom)//2)]
+    shell("input", "swipe", *point, *point, "850")
+
+
 def playback(track, playing):
     expected = "PLAYING(3)" if playing else "PAUSED(2)"
     deadline = time.monotonic() + 90
@@ -78,12 +84,41 @@ def verify_controls():
     if first < 1000:
         raise RuntimeError("Playback did not advance")
     bounds("Свернуть")
+    tap("Текст песни")
+    bounds("Second marker")
+    tap("Текст позже")
+    time.sleep(0.5)
+    tap("Second marker")
+    time.sleep(0.5)
+    if abs(playback("FixtureA", False) - 30500) > 50:
+        raise RuntimeError("Timed line did not respect the 500 ms offset")
+    tap("Сбросить смещение")
+    print("Timed LRC and exact seek verified", flush=True)
     shell("input", "swipe", "360", "250", "360", "750", "350")
     bounds("Мои треки")
+    hold("FixtureA")
+    tap("В конец очереди")
     _, y, _, bottom = bounds("Воспроизведение")
     shell("input", "swipe", "180", str((y+bottom)//2), "180", str(y-450), "350")
     bounds("Свернуть")
     print("Swipe down/up and advancing playback verified", flush=True)
+    tap("Очередь")
+    # The current item and the explicit duplicate must both survive.
+    def queue_titles():
+        dump = adb("exec-out", "uiautomator", "dump", "/dev/tty")
+        return re.findall(r'text="(Fixture[AB])"', dump)[:3]
+    if queue_titles() != ["FixtureA", "FixtureB", "FixtureA"]:
+        raise RuntimeError("Missing manual duplicate")
+    hold("FixtureB")
+    tap("На позицию ниже")
+    if queue_titles() != ["FixtureA", "FixtureA", "FixtureB"]:
+        raise RuntimeError("Wrong occurrence moved")
+    tap("Действия с очередью")
+    tap("Отменить изменение")
+    if queue_titles() != ["FixtureA", "FixtureB", "FixtureA"]:
+        raise RuntimeError("Queue undo failed")
+    tap("Обложка")
+    print("Manual repeat, move and undo verified", flush=True)
     tap("Следующий")
     playback("FixtureB", True)
     shell("input", "keyevent", "3")
@@ -113,6 +148,9 @@ def main():
     for name in ("FixtureA", "FixtureB"):
         adb("shell", "-T", "run-as", PACKAGE, "sh", "-c",
             "'cat > files/Music/" + name + ".wav'", data=fixture())
+    adb("shell", "-T", "run-as", PACKAGE, "sh", "-c",
+        "'cat > files/Music/FixtureA.lrc'",
+        data=b"[00:00.00]First marker\n[00:30.00]Second marker\n[01:00.00]Third marker\n")
     shell("am", "start", "-W", "-n", PACKAGE + "/.MainActivity")
     verify_controls()
 

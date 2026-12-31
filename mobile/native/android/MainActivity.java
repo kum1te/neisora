@@ -11,6 +11,7 @@ import android.view.inputmethod.*;
 import android.widget.*;
 import java.util.*;
 import org.json.JSONObject;
+import org.json.JSONArray;
 
 public final class MainActivity extends Activity {
     private static final int INK = 0xfff4f3f6, DIM = 0xffb9b4c6, LILAC = 0xffd5c6ff;
@@ -21,6 +22,8 @@ public final class MainActivity extends Activity {
     private SeekBar seek;
     private ListView list, queue;
     private Rows tracks, queued;
+    private LyricsPanel lyrics;
+    private TextView lyricsButton, queueMenu;
     private boolean dragging;
     private long seeking;
     private float downX, downY;
@@ -64,6 +67,9 @@ public final class MainActivity extends Activity {
         home.setVisibility(expanded ? View.GONE : View.VISIBLE);
         full.setVisibility(expanded ? View.VISIBLE : View.GONE);
         queue.setVisibility(View.GONE);
+        queueMenu.setVisibility(View.GONE);
+        lyrics.setVisibility(View.GONE);
+        lyricsButton.setText("Текст");
         cover.setVisibility(View.VISIBLE);
         queueButton.setText("Очередь");
         if (expanded) getSystemService(InputMethodManager.class).hideSoftInputFromWindow(search.getWindowToken(),0);
@@ -73,10 +79,71 @@ public final class MainActivity extends Activity {
     private Bitmap shownCover;
     private void toggleQueue() {
         boolean show = queue.getVisibility() != View.VISIBLE;
+        lyrics.setVisibility(View.GONE);
+        lyricsButton.setText("Текст");
         queue.setVisibility(show ? View.VISIBLE : View.GONE);
+        queueMenu.setVisibility(show ? View.VISIBLE : View.GONE);
         cover.setVisibility(show ? View.GONE : View.VISIBLE);
         queueButton.setText(show ? "Обложка" : "Очередь");
         if (show) queue.setSelection(app.index);
+    }
+
+    private void toggleLyrics() {
+        boolean show = lyrics.getVisibility() != View.VISIBLE;
+        if (queue.getVisibility() == View.VISIBLE) toggleQueue();
+        cover.setVisibility(show ? View.GONE : View.VISIBLE);
+        lyrics.setVisibility(show ? View.VISIBLE : View.GONE);
+        lyricsButton.setText(show ? "Обложка" : "Текст");
+        if (show) lyrics.showTrack();
+    }
+
+    private void menu(String title, LinkedHashMap<String,Runnable> items) {
+        if (items.isEmpty()) return;
+        String[] names = items.keySet().toArray(new String[0]);
+        new android.app.AlertDialog.Builder(this).setTitle(title)
+            .setItems(names, (dialog,i) -> items.get(names[i]).run()).show();
+    }
+
+    private void queueActions() {
+        String token = app.queueGeneration;
+        LinkedHashMap<String,Runnable> items = new LinkedHashMap<>();
+        if (app.queueMore) items.put("Загрузить ещё", () -> app.command("more-queue","generation",token));
+        if (!app.dynamic && app.queue.size()>1)
+            items.put(app.shuffled ? "Вернуть порядок" : "Перемешать", () -> {
+                if (token.equals(app.queueGeneration)) app.command("shuffle");
+            });
+        if (app.index+1 < app.queue.size())
+            items.put("Очистить после текущего", () -> app.command("clear-following","generation",token));
+        if (app.canUndo) items.put("Отменить изменение", () -> {
+            if (token.equals(app.queueGeneration)) app.command("undo-queue");
+        });
+        if (items.isEmpty()) app.notice("Нет доступных действий");
+        else menu("Очередь",items);
+    }
+
+    private boolean rowActions(boolean inQueue, int i) {
+        JSONObject item = (inQueue ? queued : tracks).getItem(i);
+        String token = app.queueGeneration, key = item.optString("key");
+        LinkedHashMap<String,Runnable> items = new LinkedHashMap<>();
+        if (!inQueue && "song".equals(item.optString("kind"))) {
+            items.put("Слушать следующим", () -> enqueue(key,true));
+            items.put("В конец очереди", () -> enqueue(key,false));
+        } else if (inQueue && i > app.index) {
+            int next = app.index+1;
+            if (i > next) items.put("Слушать следующим", () ->
+                app.command("move-queued","from",i,"to",next,"generation",token));
+            if (i+1 < app.queue.size()) items.put("На позицию ниже", () ->
+                app.command("move-queued","from",i,"to",i+1,"generation",token));
+            items.put("Убрать из очереди", () ->
+                app.command("remove-queued","positions",new JSONArray().put(i),"generation",token));
+        }
+        menu(item.optString("title"),items);
+        return !items.isEmpty();
+    }
+
+    private void enqueue(String key, boolean next) {
+        if (app.queue.isEmpty()) app.play("enqueue","key",key,"next",next);
+        else app.command("enqueue","key",key,"next",next);
     }
 
     @Override public void onCreate(Bundle state) {
@@ -118,6 +185,7 @@ public final class MainActivity extends Activity {
         list = new ListView(this);
         list.setDivider(null);
         list.setAdapter(tracks = new Rows(false));
+        list.setOnItemLongClickListener((parent,v,i,id) -> rowActions(false,i));
         list.setOnItemClickListener((parent, v, i, id) -> {
             JSONObject item = tracks.getItem(i);
             String key = item.optString("key");
@@ -165,11 +233,14 @@ public final class MainActivity extends Activity {
         flex(full,cover = surface);
         queue = new ListView(this);
         queue.setAdapter(queued = new Rows(true));
+        queue.setOnItemLongClickListener((parent,v,i,id) -> rowActions(true,i));
         queue.setOnItemClickListener((parent,v,i,id) -> {
             app.play("select","index",i,"generation",app.queueGeneration);
             toggleQueue();
         });
         flex(full,queue);
+        add(full,queueMenu = button("Действия с очередью","Действия с очередью",this::queueActions),48);
+        flex(full,lyrics = new LyricsPanel(this,app));
         add(full,name = label("",23,INK),48);
         add(full,artist = label("",16,DIM),32);
         seek = new SeekBar(this);
@@ -195,6 +266,7 @@ public final class MainActivity extends Activity {
         add(full,transport,76);
         LinearLayout options = box(LinearLayout.HORIZONTAL);
         flex(options,button("Повтор","Повтор",() -> choose(true)));
+        flex(options,lyricsButton = button("Текст","Текст песни",this::toggleLyrics));
         flex(options,button("Таймер","Таймер сна",() -> choose(false)));
         add(full,options,48);
         open(state != null && state.getBoolean("expanded"));
@@ -222,7 +294,8 @@ public final class MainActivity extends Activity {
             downX = e.getRawX();
             downY = e.getRawY();
             gesture = inside(mini,e) ? -1 : inside(full,e) && !inside(seek,e)
-                && !(inside(queue,e) && queue.canScrollVertically(-1)) ? 1 : 0;
+                && !(inside(queue,e) && queue.canScrollVertically(-1))
+                && !(inside(lyrics,e) && lyrics.scrolled()) ? 1 : 0;
         } else if (action == MotionEvent.ACTION_CANCEL || e.getPointerCount() > 1) gesture = 0;
         else if (gesture != 0 && (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP)) {
             float dy = gesture*(e.getRawY()-downY), dx = Math.abs(e.getRawX()-downX);
@@ -247,6 +320,7 @@ public final class MainActivity extends Activity {
     }
     @Override public void onBackPressed() {
         if (queue.getVisibility()==View.VISIBLE) toggleQueue();
+        else if (lyrics.getVisibility()==View.VISIBLE) toggleLyrics();
         else if (full.getVisibility()==View.VISIBLE) open(false);
         else if (!"local".equals(app.page)) app.command("local");
         else super.onBackPressed();
@@ -256,6 +330,7 @@ public final class MainActivity extends Activity {
     }
 
     void render(boolean rows) {
+        if (lyrics.getVisibility()==View.VISIBLE) lyrics.refresh();
         if (rows) {
             heading.setText(app.title);
             status.setText(app.status);
@@ -310,7 +385,9 @@ public final class MainActivity extends Activity {
     }
 
     private void pick() {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("audio/*")
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
+            .putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"audio/*","text/plain","text/lrc",
+                "application/lrc","application/x-lrc","application/octet-stream"})
             .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);
         startActivityForResult(intent,1);
     }
@@ -320,7 +397,8 @@ public final class MainActivity extends Activity {
         ArrayList<Uri> selected = new ArrayList<>();
         ClipData clips = data.getClipData();
         if (clips != null) {
-            for (int i=0;i<Math.min(100,clips.getItemCount());i++) selected.add(clips.getItemAt(i).getUri());
+            if (clips.getItemCount()>100) { app.notice("Выберите до 100 файлов"); return; }
+            for (int i=0;i<clips.getItemCount();i++) selected.add(clips.getItemAt(i).getUri());
         } else if (data.getData()!=null) selected.add(data.getData());
         MusicImport.start(app,selected);
     }

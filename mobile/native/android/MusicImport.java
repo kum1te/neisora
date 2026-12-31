@@ -11,17 +11,37 @@ final class MusicImport {
         app.command("local");
         app.notice("Копируем выбранные треки в neisora");
         app.files.execute(() -> {
-            int imported = 0;
+            int imported = 0, paired = 0;
+            Map<String,Uri> lyrics = new HashMap<>();
+            Map<Uri,String> audio = new LinkedHashMap<>();
             for (Uri uri : selected) {
                 try {
                     if (uri == null || !"content".equals(uri.getScheme())) continue;
-                    copy(app, uri);
-                    imported++;
+                    String name = displayName(app,uri);
+                    if (name.toLowerCase(Locale.ROOT).endsWith(".lrc"))
+                        lyrics.put(name.substring(0,name.length()-4),uri);
+                    else audio.put(uri,name);
                 } catch (IOException | RuntimeException ignored) {
                     // Providers may revoke access. Never log document names or URIs.
                 }
             }
-            String result = "Добавлено треков: " + imported + " из " + selected.size();
+            for (Map.Entry<Uri,String> entry : audio.entrySet()) {
+                try {
+                    String name = entry.getValue();
+                    File file = copy(app,entry.getKey(),name);
+                    imported++;
+                    Uri lrc = lyrics.get(name.substring(0,name.lastIndexOf('.')));
+                    if (lrc != null) {
+                        String stem = file.getName().substring(0,file.getName().lastIndexOf('.'));
+                        transfer(app,lrc,new File(file.getParentFile(),stem+".lrc"),512*1024);
+                        paired++;
+                    }
+                } catch (IOException | RuntimeException ignored) {
+                    // Report aggregate counts without exposing provider metadata.
+                }
+            }
+            String result = "Добавлено треков: " + imported + " из " + audio.size()
+                    + (lyrics.isEmpty() ? "" : ". Текстов: " + paired);
             app.main.post(() -> {
                 app.command("scan-local");
                 app.notice(result);
@@ -29,7 +49,7 @@ final class MusicImport {
         });
     }
 
-    private static void copy(PlayerApp app, Uri uri) throws IOException {
+    private static String displayName(PlayerApp app, Uri uri) throws IOException {
         String name;
         try (Cursor c = app.getContentResolver().query(uri,
                 new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)) {
@@ -37,6 +57,10 @@ final class MusicImport {
             name = c.getString(0);
         }
         if (name == null || name.length() > 512) throw new IOException();
+        return name;
+    }
+
+    private static File copy(PlayerApp app, Uri uri, String name) throws IOException {
         int dot = name.lastIndexOf('.');
         if (dot <= 0) throw new IOException();
         String suffix = name.substring(dot+1).toLowerCase(Locale.ROOT);
@@ -46,7 +70,16 @@ final class MusicImport {
         File folder = new File(app.getFilesDir(),"Music");
         if (!folder.isDirectory() && !folder.mkdirs()) throw new IOException();
         File target = new File(folder,stem+"."+suffix);
-        if (target.exists()) target = new File(folder,stem+"-"+UUID.randomUUID()+"."+suffix);
+        String prefix = stem+".";
+        File[] matches = folder.listFiles((dir,filename) -> filename.startsWith(prefix));
+        if (matches == null) throw new IOException();
+        if (matches.length > 0) target = new File(folder,stem+"-"+UUID.randomUUID()+"."+suffix);
+        transfer(app,uri,target,512L*1024*1024);
+        return target;
+    }
+
+    private static void transfer(PlayerApp app, Uri uri, File target, long limit) throws IOException {
+        File folder = target.getParentFile();
         File temp = File.createTempFile("import-", ".part", app.getCacheDir());
         try {
             try (InputStream in = app.getContentResolver().openInputStream(uri);
@@ -56,7 +89,7 @@ final class MusicImport {
                 long total = 0;
                 for (int n; (n = in.read(buffer)) != -1;) {
                     total += n;
-                    if (n == 0 || total > 512L*1024*1024 || folder.getUsableSpace() < 64L*1024*1024)
+                    if (n == 0 || total > limit || folder.getUsableSpace() < 64L*1024*1024)
                         throw new IOException();
                     out.write(buffer,0,n);
                 }
