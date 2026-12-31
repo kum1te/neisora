@@ -131,6 +131,7 @@ public final class PlaybackService extends Service {
     @Override public IBinder onBind(Intent intent) { return null; }
     @Override public void onDestroy() {
         app.service = null;
+        app.interruptPlayback();
         unregisterReceiver(unplug);
         releaseFocus();
         session.release();
