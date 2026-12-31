@@ -64,7 +64,7 @@ FIXTURE=r'''
             }
             console.log("NEI_MULTI_STATE",JSON.stringify({
                 sequence:window.fixtureSequence,id:vm.current?.id || "",generation:vm.playbackGeneration,
-                position:vm.position || 0,volume:vm.volume,paused:!!vm.paused,active:!!vm.active,
+                position:vm.position || 0,volume:vm.volume,paused:!!vm.paused,active:!!vm.active,buffering:!!vm.buffering,
                 role:vm.multi?.role || "idle",connected:!!vm.multi?.connected,route:vm.multi?.route || "unknown",
                 members:vm.multi?.members?.length || 0,error:vm.multi?.error || "",
                 holding:!!vm.fixtureTransitionHeld,resolving:!!vm.resolving,suspended:!!vm.multi?.suspended
@@ -105,7 +105,7 @@ def launch_peer(binary,profile,role,commands,audio,loopback=True):
     return proc
 
 
-def run(binary,root,check_sleep=False,remote_launch=None,external=False,report=None):
+def run(binary,root,check_sleep=False,remote_launch=None,external=False,report=None,sample_sync=False):
     outcome={"schema":1,"passed":False,"external":external,"checks":[],"maxVerifiedSkewSeconds":0.0}
     commands=root/'commands.json'
     commands.write_text('{"sequence":0,"host":"prepare","guest":"prepare"}')
@@ -117,6 +117,7 @@ def run(binary,root,check_sleep=False,remote_launch=None,external=False,report=N
     selector=selectors.DefaultSelector()
     processes=[]
     snapshots={}
+    buffers={}
     invite=None
     logs=[]
     for role in ('host','guest'):
@@ -128,17 +129,24 @@ def run(binary,root,check_sleep=False,remote_launch=None,external=False,report=N
         deadline=time.monotonic()+limit
         while time.monotonic()<deadline:
             for event,_ in selector.select(.1):
-                line=event.fileobj.readline()
-                if not line:
+                chunk=os.read(event.fd,65536)
+                if not chunk:
                     selector.unregister(event.fileobj)
                     continue
-                if 'NEI_MULTI_INVITE ' in line:
-                    invite=line.split('NEI_MULTI_INVITE ',1)[1].strip()
-                elif 'NEI_MULTI_STATE ' in line:
-                    snapshots[event.data]=json.loads(line.split('NEI_MULTI_STATE ',1)[1])
-                else:
-                    logs.append(line.strip())
-                    logs[:]=logs[-15:]
+                role=event.data
+                buffers[role]=buffers.get(role,b'')+chunk
+                if len(buffers[role])>65536:raise AssertionError('Fixture output exceeded its bound')
+                while b'\n' in buffers[role]:
+                    raw,buffers[role]=buffers[role].split(b'\n',1)
+                    line=raw.decode('utf-8',errors='replace')
+                    if 'NEI_MULTI_INVITE ' in line:
+                        invite=line.split('NEI_MULTI_INVITE ',1)[1].strip()
+                    elif 'NEI_MULTI_STATE ' in line:
+                        snapshots[role]=json.loads(line.split('NEI_MULTI_STATE ',1)[1])
+                        snapshots[role]['received']=time.monotonic()
+                    else:
+                        logs.append(line.strip())
+                        logs[:]=logs[-15:]
             if any(p.poll() is not None for p in processes):
                 raise AssertionError(f'Native client exited during {label}: {logs}')
             if condition():
@@ -185,6 +193,24 @@ def run(binary,root,check_sleep=False,remote_launch=None,external=False,report=N
         wait(lambda:aligned(True) and abs(snapshots['guest']['position']-12)<.5,'Paused exact seek propagated')
         command(host='resume')
         wait(lambda:aligned() and snapshots['host']['position']>13,'Resume and elapsed position synchronized')
+        if sample_sync:
+            started=time.monotonic();samples=[];last=None
+            def sampled():
+                nonlocal last
+                now=time.monotonic()
+                if now-started>=2 and all(r in snapshots for r in ('host','guest')):
+                    h,g=snapshots['host'],snapshots['guest']
+                    marker=(h.get('received'),g.get('received'))
+                    if marker!=last and h['active'] and g['active'] and not h['paused'] and not g['paused'] and not h.get('buffering') and not g.get('buffering') and h['id']==g['id']:
+                        last=marker
+                        samples.append(abs((h['position']+now-h['received'])-(g['position']+now-g['received'])))
+                return now-started>=6
+            wait(sampled,'Steady playback position samples collected',10)
+            assert len(samples)>=10,'steady synchronization needs enough independent samples'
+            ordered=sorted(samples)
+            outcome['steadyPositionSkewSeconds']={'count':len(samples),'median':ordered[len(ordered)//2],
+                'p95':ordered[min(len(ordered)-1,int(len(ordered)*.95))],'max':max(ordered)}
+            assert outcome['steadyPositionSkewSeconds']['p95']<.6,'steady position skew exceeded fixture tolerance'
         command(host='track')
         wait(lambda:aligned() and snapshots['host']['id']=='aaaaaaaaaa2','Track change propagated')
         old=snapshots['guest']['generation']

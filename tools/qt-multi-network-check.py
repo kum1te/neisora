@@ -56,4 +56,4 @@ if __name__=='__main__':
     args=parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='neisora-multi-internet-') as root:
         playback.run(args.binary.resolve(strict=True),Path(root),remote_launch=lambda role:RemoteProcess(args,role) if role==args.remote_role else None,
-                     external=True,report=args.report)
+                     external=True,report=args.report,sample_sync=True)
