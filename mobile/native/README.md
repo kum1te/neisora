@@ -82,6 +82,9 @@ seek, next, natural EOF, background pause/resume, the Android document
 picker and paused session restoration. A signed-out search returned catalog
 metadata. The expanded run also covered LRC import, timing adjustment,
 line seeking, manual duplicates, queue movement and undo.
+Stopping the playback service removed its MediaSession and active Android
+audio configuration while retaining the track and paused position. The
+smoke test includes this check and verifies that the app process survives.
 No online track was played. ARM64 package verification checks
 the signature, alignment and libraries only. iOS compilation and runtime
 behavior remain unverified.

@@ -132,6 +132,27 @@ def verify_controls():
     if playback("FixtureB", False) < paused + 1000:
         raise RuntimeError("No progress after background resume")
     print("Next, background media controls and resume verified", flush=True)
+    shell("cmd", "media_session", "dispatch", "play")
+    playback("FixtureB", True)
+    pid = shell("pidof", PACKAGE).strip()
+    result = shell("run-as", PACKAGE, "am", "stopservice", "--user", "0",
+                   "-n", PACKAGE + "/.PlaybackService")
+    if "Service stopped" not in result:
+        raise RuntimeError("Playback service did not stop")
+    deadline = time.monotonic() + 15
+    while True:
+        session = shell("dumpsys", "media_session")
+        configurations = shell("dumpsys", "audio").splitlines()
+        active = any(re.search(r"u/pid:\d+/" + re.escape(pid) + r"\b", line)
+                     and "state:started" in line for line in configurations)
+        if PACKAGE not in session and not active:
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Audio or media session survived service destruction")
+        time.sleep(0.5)
+    if shell("pidof", PACKAGE).strip() != pid:
+        raise RuntimeError("App process exited instead of stopping playback")
+    print("Service destruction stops audio without killing the app", flush=True)
 
 
 def main():
