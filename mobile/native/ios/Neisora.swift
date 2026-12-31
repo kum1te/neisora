@@ -28,6 +28,8 @@ private struct Library: View {
     @State private var expanded = false
     @State private var importing = false
     @State private var query = ""
+    @State private var localSearch = false
+    @State private var localQuery = ""
 
     var body: some View {
         NavigationStack {
@@ -91,6 +93,7 @@ private struct Library: View {
             .toolbar {
                 Button { importing = true } label: { Label("Файлы", systemImage: "plus") }
                 Menu {
+                    Button("Поиск по моим трекам") { localSearch = true }
                     Button("История прослушивания") { player.send("history") }
                     Button("Обновить страницу") { player.send("refresh") }
                     Button("Назад по страницам") { player.send("back") }
@@ -103,6 +106,15 @@ private struct Library: View {
             if case .success(let urls) = result { player.importDocuments(urls) }
         }
         .fullScreenCover(isPresented: $expanded) { NowPlaying(player: player) }
+        .alert("Поиск по моим трекам", isPresented: $localSearch) {
+            TextField("Трек, исполнитель или альбом", text: $localQuery)
+            Button("Найти") {
+                let value = String(localQuery.prefix(128)).trimmingCharacters(in: .whitespacesAndNewlines)
+                player.send("local", ["query":value])
+            }
+            Button("Все треки") { localQuery = ""; player.send("local") }
+            Button("Отмена", role: .cancel) {}
+        }
         .alert("neisora", isPresented: Binding(get: { !expanded && !player.notice.isEmpty },
             set: { if !$0 { player.notice = "" } })) { Button("OK") { player.notice = "" } }
             message: { Text(verbatim: player.notice) }

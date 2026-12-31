@@ -398,6 +398,7 @@ public final class MainActivity extends Activity {
     private void navigation() {
         LinkedHashMap<String,Runnable> items = new LinkedHashMap<>();
         items.put("Громкость плеера",this::volume);
+        items.put("Поиск по моим трекам",this::localSearch);
         items.put("История прослушивания", () -> app.command("history"));
         items.put("Обновить страницу", () -> app.command("refresh"));
         items.put("Назад по страницам", () -> app.command("back"));
@@ -417,6 +418,18 @@ public final class MainActivity extends Activity {
         new android.app.AlertDialog.Builder(this).setTitle("Громкость плеера")
             .setView(slider).setPositiveButton("Применить",(d,w) ->
                 app.command("volume","value",slider.getProgress()))
+            .setNegativeButton("Отмена",null).show();
+    }
+
+    private void localSearch() {
+        EditText query = new EditText(this);
+        query.setSingleLine();
+        query.setHint("Трек, исполнитель или альбом");
+        query.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(128)});
+        new android.app.AlertDialog.Builder(this).setTitle("Поиск по моим трекам")
+            .setView(query).setPositiveButton("Найти",(d,w) ->
+                app.command("local","query",query.getText().toString().trim()))
+            .setNeutralButton("Все треки",(d,w) -> app.command("local"))
             .setNegativeButton("Отмена",null).show();
     }
 

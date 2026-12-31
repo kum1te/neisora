@@ -78,6 +78,12 @@ playback and real provider responses still need physical-device testing.
 
 ## Account integration gap
 
+The current development priority is the signed-out mobile player. Account
+integration is deferred by maintainer choice. Local playback, import, queue,
+lyrics, system media controls and signed-out catalog browsing remain in scope.
+OAuth configuration is not a prerequisite for developing or testing these
+features. Authenticated library and recommendation parity remain future work.
+
 The shared Api currently authenticates with a YouTube cookie session through
 save_cookies_if_current and SAPISIDHASH headers. It has no OAuth access-token
 adapter. A Google Sign-In token cannot be passed to the existing cookie store.
