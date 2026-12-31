@@ -269,6 +269,11 @@ fn file_hash(path: &Path) -> Result<(u64, String), String> {
 }
 fn archive_path(raw: &Path, root: &str) -> Result<PathBuf, String> {
     use std::path::Component;
+    // Archive names use forward slashes. Windows treats a backslash as a
+    // separator, so reject it before components() hides it inside a boundary.
+    if raw.to_str().is_none_or(|name| name.contains('\\')) {
+        return Err("Недопустимый путь в обновлении".into());
+    }
     let mut parts = raw.components();
     if parts.next() != Some(Component::Normal(std::ffi::OsStr::new(root))) {
         return Err("Неожиданный каталог в обновлении".into());
@@ -875,6 +880,7 @@ mod tests {
         assert!(archive_path(Path::new("neisora-2.1.0/../a"), "neisora-2.1.0").is_err());
         assert!(archive_path(Path::new("neisora-2.1.0/C:bad"), "neisora-2.1.0").is_err());
         assert!(archive_path(Path::new("neisora-2.1.0/a\\b"), "neisora-2.1.0").is_err());
+        assert!(archive_path(Path::new(r"neisora-2.1.0\a\b"), "neisora-2.1.0").is_err());
         let dir = tempfile::tempdir().unwrap();
         let target = Target {
             package: Package::LinuxPortable,
