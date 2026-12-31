@@ -11,6 +11,8 @@ pub(super) fn allowed(action: &str) -> bool {
         action,
         "initialize"
             | "home"
+            | "overview"
+            | "artwork"
             | "search"
             | "browse"
             | "more-feed"

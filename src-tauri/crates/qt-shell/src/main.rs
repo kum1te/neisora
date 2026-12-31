@@ -1179,6 +1179,13 @@ fn run_backend(
     let local_music = Arc::new(neisora_core::local_music::LocalMusic::new(
         directory.clone(),
     ));
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if local_music.status().folders.is_empty() {
+        let imports = directory.parent().ok_or("Missing app directory")?.join("Music");
+        std::fs::create_dir_all(&imports)?;
+        neisora_core::platform::private_directory(&imports)?;
+        local_music.add_folder(imports)?;
+    }
     let mut local_updates = local_music.subscribe_updates();
     {
         let _guard = runtime.enter();

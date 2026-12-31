@@ -26,17 +26,13 @@ jobs:
       - name: Check JNI callbacks with a host-only echo fixture
         if: runner.os == 'Linux'
         run: bash mobile/native/tests/check-jni.sh
-      - name: Build and link the Android adapter with libmpv
+      - name: Build and verify the private Android test APK
         if: runner.os == 'Linux'
-        run: bash mobile/native/check-android.sh
-      - name: Configure iOS bindings
+        run: bash mobile/native/android/build-debug.sh
+      - name: Compile SwiftUI and link unsigned iPhone app
         if: runner.os == 'macOS'
         run: |
-          echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios=-isysroot $(xcrun --sdk iphoneos --show-sdk-path)" >> "$GITHUB_ENV"
-      - name: Build iOS archive and check exported entry point
-        if: runner.os == 'macOS'
-        run: |
-          cargo build --locked --manifest-path src-tauri/Cargo.toml -p neisora-mobile --target ${{ matrix.target }}
+          bash mobile/native/ios/build-unsigned.sh
           archive=src-tauri/target/${{ matrix.target }}/debug/libneisora_mobile.a
           nm -g "$archive" > "$RUNNER_TEMP/mobile-symbols.txt"
           grep -E ' T _?neisora_mobile_run$' "$RUNNER_TEMP/mobile-symbols.txt"

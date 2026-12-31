@@ -21,14 +21,39 @@ Rust archive and mpv. Keep the Java class name and native methods when using
 an Android code shrinker. NativePlayer.start takes the application files
 directory and a process-scoped listener. It queues initialization itself.
 
-The link test uses the SHA-256 pinned arm64-v8a audio JAR from
-[media-kit v1.1.9](https://github.com/media-kit/libmpv-android-audio-build/releases/tag/v1.1.9).
-The test extracts only libmpv.so into temporary storage. Do not ship the
-test output. Packaging still needs a corresponding-source inventory and
-notices for all linked binaries.
+## Android
 
-The macOS CI job targets aarch64-apple-ios with the iPhoneOS SDK and checks
-the Rust archive symbol. It does not link an iOS mpv framework.
+The link test uses SHA-256 pinned arm64-v8a or x86_64 audio JARs from
+[media-kit v1.1.9](https://github.com/media-kit/libmpv-android-audio-build/releases/tag/v1.1.9).
+Only libmpv.so is extracted. Set ANDROID_HOME to an SDK with Android 35
+and build tools 35.0.0, then run the following with Python 3 available.
+
+```sh
+bash mobile/native/android/build-debug.sh
+```
+
+The local candidate is artifacts/mobile-android/neisora-arm64-debug.apk.
+The debug key stays in the ignored output directory unless NEISORA_DEBUG_KEY
+selects another private debug keystore. Keep that key to install updates.
+Do not use production signing keys. No artifacts are published by CI.
+
+For emulator testing add the x86_64-linux-android Rust target and set
+ANDROID_ABI=x86_64. This variant enables run-as. Use an empty disposable
+Android 15 AVD called neisora, serial emulator-5586 on ADB server port 5049.
+Run `python3 mobile/native/tests/android-smoke.py` after boot. The test
+refuses an existing package and creates silent WAVs only in the emulator.
+
+## iPhone
+
+On macOS with Xcode and the aarch64-apple-ios Rust target, run
+`bash mobile/native/ios/build-unsigned.sh`. The build uses the iPhoneOS
+SDK and the SHA-256 pinned audio XCFrameworks from
+[media-kit Darwin v0.7.5](https://github.com/media-kit/libmpv-darwin-build/releases/tag/v0.7.5).
+The output is an unsigned development bundle under artifacts/mobile-ios.
+Device provisioning and signing are separate steps.
+
+Both platforms need the corresponding-source inventory and dependency
+notices before distribution. These development builds are for private tests.
 
 ## Host integration
 
@@ -40,5 +65,16 @@ The host must keep its service alive across UI recreation and stop dispatch
 before returning from the serve callback. A new process is needed to restart
 the backend after shutdown.
 
-Device UI integration, mobile file import, sign-in, background services,
-audio interruptions and physical audio output still require platform testing.
+The native UIs copy selected files into private Music storage and leave the
+originals intact. Imports are limited to 100 files per batch, 512 MiB each.
+The mobile command list deliberately excludes desktop login helpers. Mobile
+sign-in is not implemented. Device audio, interruption handling, background
+playback and real provider responses still need physical-device testing.
+
+The Android 15 x86_64 emulator run used an empty AVD and silent WAVs.
+It covered clean installation, JNI initialization, the two player swipes,
+seek, next, natural EOF, background pause/resume, the Android document
+picker and paused session restoration. A signed-out search returned catalog
+metadata. No online track was played. ARM64 package verification checks
+the signature, alignment and libraries only. iOS compilation and runtime
+behavior remain unverified.
