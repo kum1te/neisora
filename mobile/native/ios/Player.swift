@@ -208,11 +208,36 @@ final class Player: ObservableObject {
     func apply(_ event: Fields) {
         let type = event["type"] as? String ?? ""
         var patch = type == "playback" ? event : event["state"] as? Fields ?? [:]
-        let user = UInt64(event["accountGeneration"] as? String ?? "") ?? account
+        let user = UInt64(event["accountGeneration"] as? String ?? patch["accountGeneration"] as? String ?? "") ?? account
         let request = UInt64(event["viewGeneration"] as? String ?? "") ?? view
         let token = UInt64(event[type == "playback" ? "generation" : "playbackGeneration"] as? String ?? "") ?? generation
         guard user >= account, request >= view, token >= generation else { return }
-        if user != account { account = user; local = nil; upcoming = nil; upcomingState = nil }
+        if user != account {
+            account = user
+            local = nil
+            upcoming = nil
+            upcomingState = nil
+            feed = []
+            library = []
+            queue = []
+            queueID = ""
+            current = nil
+            cover = nil
+            coverKey = ""
+            coverRank = 0
+            timedLines = []
+            plain = ""
+            lyricStatus = ""
+            lyricOffset = 0
+            position = 0
+            duration = 0
+            paused = true
+            buffering = false
+            canUndo = false
+            queueMore = false
+            dynamic = false
+            shuffled = false
+        }
         if request != view { view = request; local = nil }
         if token != generation {
             generation = token

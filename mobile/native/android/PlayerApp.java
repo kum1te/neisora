@@ -157,11 +157,28 @@ public final class PlayerApp extends Application implements NativePlayer.Listene
         String type = event.optString("type");
         JSONObject state = event.optJSONObject("state");
         if ("playback".equals(type)) state = event;
-        long epoch = event.optLong("accountGeneration", account);
+        long epoch = event.optLong("accountGeneration",
+            state == null ? account : state.optLong("accountGeneration",account));
         if (epoch < account) return;
         if (epoch > account) {
             account = epoch;
             pendingQueue = pendingLibrary = null;
+            pendingQueueState = null;
+            feed.clear();
+            library.clear();
+            queue.clear();
+            queueGeneration = "";
+            current = null;
+            cover = null;
+            image = "";
+            coverRank = 0;
+            pendingPlayback = null;
+            lyrics = null;
+            lyricStatus = playerStatus = "";
+            lyricsLoading = buffering = false;
+            lyricOffset = position = duration = 0;
+            paused = true;
+            canUndo = queueMore = dynamic = shuffled = false;
         }
         long request = event.optLong("viewGeneration", view);
         if (request < view) return;
@@ -240,6 +257,7 @@ public final class PlayerApp extends Application implements NativePlayer.Listene
             lyricOffset = state.optDouble("lyricsOffset",lyricOffset);
             if (state.has("current")) {
                 current = state.optJSONObject("current");
+                if (current != null && current.length() == 0) current = null;
                 String key = current == null ? "" : current.optString("image");
                 if (!key.equals(image)) {
                     image = key;
