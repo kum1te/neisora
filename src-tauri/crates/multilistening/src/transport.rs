@@ -186,6 +186,13 @@ fn direct_address(address: EndpointAddr) -> EndpointAddr {
     }
     direct
 }
+fn relay_address(address: EndpointAddr) -> EndpointAddr {
+    let mut relay = EndpointAddr::new(address.id);
+    for url in address.relay_urls() {
+        relay = relay.with_relay_url(url.clone());
+    }
+    relay
+}
 fn bounded_address(address: EndpointAddr) -> EndpointAddr {
     let mut out = EndpointAddr::new(address.id);
     for relay in address.relay_urls().take(4) {
@@ -779,6 +786,11 @@ impl Guest {
                 let mut candidate = invitation.clone();
                 if !relay_enabled {
                     candidate.address = direct_address(candidate.address);
+                } else {
+                    // This is the fallback after the direct candidates failed.
+                    // Do not race the same unreachable addresses against the
+                    // relay again during the second handshake.
+                    candidate.address = relay_address(candidate.address);
                 }
                 let direct_deadline = if !relay_enabled && network.allow_relays {
                     deadline.min(Instant::now() + Duration::from_secs(6))
