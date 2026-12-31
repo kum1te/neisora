@@ -164,6 +164,7 @@ public final class MainActivity extends Activity {
         brand.setTypeface(Typeface.DEFAULT_BOLD);
         flex(top, brand);
         top.addView(button("+ Файлы","Импортировать аудио",this::pick),-2,-1);
+        top.addView(button("⋮","Навигация и обновление",this::navigation),dp(48),-1);
         add(home,top,54);
         search = new EditText(this);
         search.setSingleLine();
@@ -385,11 +386,25 @@ public final class MainActivity extends Activity {
     }
 
     private void pick() {
+        getSystemService(InputMethodManager.class).hideSoftInputFromWindow(search.getWindowToken(),0);
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
             .putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"audio/*","text/plain","text/lrc",
                 "application/lrc","application/x-lrc","application/octet-stream"})
             .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);
         startActivityForResult(intent,1);
+    }
+
+    private void navigation() {
+        LinkedHashMap<String,Runnable> items = new LinkedHashMap<>();
+        items.put("История прослушивания", () -> app.command("history"));
+        items.put("Обновить страницу", () -> app.command("refresh"));
+        items.put("Назад по страницам", () -> app.command("back"));
+        items.put("Вперёд по страницам", () -> app.command("forward"));
+        items.put("Сканировать локальную музыку", () -> {
+            app.command("scan-local");
+            app.notice("Сканирование запрошено");
+        });
+        menu("Навигация",items);
     }
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);

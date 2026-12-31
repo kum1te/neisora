@@ -88,7 +88,16 @@ private struct Library: View {
             }
             .padding(.horizontal)
             .navigationTitle("neisora").navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button { importing = true } label: { Label("Файлы", systemImage: "plus") } }
+            .toolbar {
+                Button { importing = true } label: { Label("Файлы", systemImage: "plus") }
+                Menu {
+                    Button("История прослушивания") { player.send("history") }
+                    Button("Обновить страницу") { player.send("refresh") }
+                    Button("Назад по страницам") { player.send("back") }
+                    Button("Вперёд по страницам") { player.send("forward") }
+                    Button("Сканировать локальную музыку") { player.send("scan-local") }
+                } label: { Label("Навигация", systemImage: "ellipsis") }
+            }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.audio, UTType(filenameExtension: "lrc") ?? .plainText], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { player.importDocuments(urls) }
