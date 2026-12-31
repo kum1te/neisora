@@ -4,6 +4,7 @@ mod actions;
 mod bans;
 mod commands;
 mod covers;
+mod diagnostic_log;
 mod discord;
 mod equalizer;
 mod feed;
@@ -130,6 +131,7 @@ impl Catalog {
 }
 struct Backend {
     multi: multi::Multi,
+    logs: diagnostic_log::Logs,
     #[cfg(any(debug_assertions, feature = "ui-fixtures"))]
     multi_fixture: Option<PathBuf>,
     updates: Arc<updates::Updates>,
@@ -335,6 +337,17 @@ impl Backend {
     ) -> Result<(), String> {
         match action.as_str() {
             #[cfg(feature = "ui-fixtures")]
+            "multi-fixture-hold" if self.multi_fixture.is_some() => {
+                let _guard = self.transitions.lock().await;
+                let changed = self.playback_changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                state(json!({"fixtureTransitionHeld":true}));
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(20), changed).await;
+                state(json!({"fixtureTransitionHeld":false}));
+                return Ok(());
+            }
+            #[cfg(feature = "ui-fixtures")]
             "multi-fixture-disconnect" if self.multi_fixture.is_some() => {
                 if let Some(host) = self.multi.host() {
                     host.disconnect_fixture();
@@ -366,7 +379,7 @@ impl Backend {
                 return self.change_bans(&action, &args, intent).await
             }
             "like" | "share" | "copy-share" | "open-share" | "diagnostics" | "copy-diagnostics"
-            | "export-diagnostics" | "clear-diagnostics" | "dismiss-notice" => {
+            | "export-diagnostics" | "export-logs" | "clear-diagnostics" | "dismiss-notice" => {
                 return self.actions_command(&action, &args).await;
             }
             "lyrics" | "lyric-versions" | "lyric-preview" | "lyric-select" | "lyric-reset"
@@ -844,6 +857,18 @@ extern "C" fn dispatch(data: *const c_char, length: usize) {
     // The synchronous callback receives a Qt-owned byte slice valid until return.
     let raw = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), length) };
     let Some((action, mut args, account)) = commands::parse(raw) else {
+        if let (Some(this), Ok(value)) = (BACKEND.get(), serde_json::from_slice::<Value>(raw)) {
+            if value["action"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("multi-"))
+            {
+                this.multi.trace.fail(
+                    neisora_multilistening::trace::Stage::CommandRejected,
+                    neisora_multilistening::trace::Fault::InvalidCommand,
+                );
+                this.multi.patch(json!({"busy":false,"error":"Некорректная команда MultiListening. Проверь имя и приглашение."}));
+            }
+        }
         return;
     };
     let Some(this) = BACKEND.get().cloned() else {
@@ -1026,6 +1051,11 @@ extern "C" fn dispatch(data: *const c_char, length: usize) {
         // Login/logout intentionally change the epoch themselves. Other old
         // requests must not publish even a generic error into the next account.
         if !is_account && this.api.session_generation()!=account {return;}
+        if let Err(error)=&result {
+            if !is_play || this.playback.load(Ordering::Acquire)==request {
+                this.player.diagnostics.record(neisora_core::diagnostics::Stage::Control,neisora_core::diagnostics::Outcome::Failed,Some(error));
+            }
+        }
         if is_play {publish(json!({"type":"state","playIntent":request.to_string(),"state":{"queueLoading":false,"pendingKey":""}}));}
         if this.smoke && result.is_err(){eprintln!("Qt smoke command rejected or failed");}
         if result.is_err()
@@ -1243,6 +1273,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let this = Arc::new(Backend {
         multi: multi::Multi::new(&directory),
+        logs: diagnostic_log::Logs::new(&directory, production_profile),
         #[cfg(any(debug_assertions, feature = "ui-fixtures"))]
         multi_fixture: if !production_profile {
             args.iter()
@@ -1340,6 +1371,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         migration_warning,
     });
     let _ = BACKEND.set(this.clone());
+    let diagnostic_worker = this.start_diagnostic_log();
     this.updates
         .worker(runtime.handle(), production_profile && !check_package);
     let wallpaper_backend = this.clone();
@@ -1516,6 +1548,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     this.login_cancel.send_replace(true);
     runtime.block_on(this.clone().leave_multi());
     audio_worker.abort();
+    diagnostic_worker.abort();
+    this.logs.flush(
+        this.player.diagnostics.snapshot(),
+        this.multi.trace.snapshot(),
+    );
     *this.prefetch.lock().unwrap() = prefetch::Slot::default();
     let _ = runtime.block_on(this.save_checkpoint());
     let _ = runtime.block_on(this.session.commit_selection());

@@ -1,7 +1,7 @@
 //! Bounded, in-memory diagnostics. Raw provider errors and media metadata never enter it.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, sync::Mutex, time::Instant};
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
     Search,
@@ -20,14 +20,14 @@ pub enum Stage {
     Recovery,
     Control,
 }
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Started,
     Ready,
     Failed,
 }
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Code {
     Network,
@@ -47,9 +47,10 @@ pub enum Code {
     Component,
     Unknown,
 }
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Event {
+    pub timestamp_ms: u64,
     pub milliseconds_ago: u128,
     pub seconds_ago: u64,
     pub stage: Stage,
@@ -57,14 +58,23 @@ pub struct Event {
     pub code: Option<Code>,
 }
 struct Entry {
+    timestamp_ms: u64,
     time: Instant,
     stage: Stage,
     outcome: Outcome,
     code: Option<Code>,
 }
-#[derive(Default)]
 pub struct Diagnostics {
     events: Mutex<VecDeque<Entry>>,
+    changed: tokio::sync::watch::Sender<u64>,
+}
+impl Default for Diagnostics {
+    fn default() -> Self {
+        Self {
+            events: Mutex::default(),
+            changed: tokio::sync::watch::channel(0).0,
+        }
+    }
 }
 impl Diagnostics {
     pub fn record(&self, stage: Stage, outcome: Outcome, error: Option<&str>) {
@@ -74,11 +84,16 @@ impl Diagnostics {
             events.pop_front();
         }
         events.push_back(Entry {
+            timestamp_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
             time: Instant::now(),
             stage,
             outcome,
             code,
         });
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
     pub fn failure<T>(&self, stage: Stage, result: Result<T, String>) -> Result<T, String> {
         if let Err(error) = &result {
@@ -86,11 +101,15 @@ impl Diagnostics {
         }
         result
     }
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
     pub fn clear(&self) {
         self.events
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
     pub fn snapshot(&self) -> Vec<Event> {
         self.events
@@ -98,6 +117,7 @@ impl Diagnostics {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|e| Event {
+                timestamp_ms: e.timestamp_ms,
                 milliseconds_ago: e.time.elapsed().as_millis(),
                 seconds_ago: e.time.elapsed().as_secs(),
                 stage: e.stage,

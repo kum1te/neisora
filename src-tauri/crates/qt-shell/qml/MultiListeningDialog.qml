@@ -8,6 +8,22 @@ UiDialog {
     maximumWidth:540
     initialFocusItem:nameField.visible ? nameField : closeButton
     property var model:backend.state.multi || ({role:"idle"})
+    property int connectSeconds:0
+    readonly property bool connecting:!!model.busy
+    onConnectingChanged:connectSeconds=0
+    readonly property var phases:({
+        bind:Theme.t("Открываем сетевое соединение…"),
+        relay:Theme.t("Связываемся с ретранслятором…"),
+        relay_ready:Theme.t("Связываемся с ретранслятором…"),
+        invitation:Theme.t("Проверяем приглашение…"),
+        connect:Theme.t("Связываемся с ведущим…"),
+        hello:Theme.t("Проверяем приглашение…"),
+        welcome:Theme.t("Ожидаем ответ ведущего…"),
+        local_queue:Theme.t("Сохраняем личную очередь…"),
+        local_stop:Theme.t("Подготавливаем плеер…"),
+        retry:Theme.t("Повторяем подключение…")
+    })
+    Timer {interval:1000;repeat:true;running:dialog.visible && dialog.connecting;onTriggered:dialog.connectSeconds++}
     property bool joining:false
     property bool advanced:false
     property bool upcomingOpen:false
@@ -115,6 +131,14 @@ UiDialog {
                     }
                 }
             }
+            T {
+                Layout.fillWidth:true
+                visible:dialog.connecting
+                text:(dialog.phases[dialog.model.phase] || Theme.t("Подключаемся…"))+
+                    (dialog.model.attempt ? "  ·  "+dialog.model.attempt+"/"+(dialog.model.attemptLimit || 2) : "")+
+                    "  ·  "+dialog.connectSeconds+" "+Theme.t("с")
+                font.pixelSize:12;color:Theme.accent;wrapMode:Text.WordWrap;elide:Text.ElideNone
+            }
             ColumnLayout {
                 visible:dialog.host
                 Layout.fillWidth:true;spacing:12
@@ -214,6 +238,7 @@ UiDialog {
                     }
                 }
                 UiButton {objectName:"multiResync";visible:dialog.guest && (!!dialog.model.connected || !!dialog.model.canRetry);text:dialog.model.connected ? Theme.t("Синхронизировать") : Theme.t("Подключиться снова");onClicked:backend.command("multi-resync")}
+                UiButton {visible:!!dialog.model.error || (dialog.connecting && dialog.connectSeconds>=10);text:Theme.t("Сохранить журнал");onClicked:backend.command("export-logs")}
                 UiButton {objectName:"multiLeave";visible:dialog.active || !!dialog.model.busy;text:dialog.host ? Theme.t("Закрыть комнату") : dialog.model.busy && !dialog.active ? Theme.t("Отменить") : Theme.t("Выйти из комнаты");onClicked:backend.command("multi-leave")}
             }
         }

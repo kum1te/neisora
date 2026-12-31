@@ -25,6 +25,8 @@ enum Command {
     MultiResync,
     #[cfg(feature = "ui-fixtures")]
     MultiFixtureDisconnect,
+    #[cfg(feature = "ui-fixtures")]
+    MultiFixtureHold,
     #[cfg(any(debug_assertions, feature = "ui-fixtures"))]
     MultiFixturePlay {
         number: u64,
@@ -153,6 +155,7 @@ enum Command {
     Diagnostics,
     CopyDiagnostics,
     ExportDiagnostics,
+    ExportLogs,
     ClearDiagnostics,
     DismissNotice,
     Lyrics {

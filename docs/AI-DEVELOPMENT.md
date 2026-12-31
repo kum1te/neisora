@@ -139,6 +139,12 @@ pause suspend the follower until explicit resync. Keep local volume and EQ intac
 
 Bind loads to both room and playback generations and cancel native initialization
 cooperatively. Do not abort a worker in the middle of native player initialization.
+Keep structured connection traces across leaving a room. Persistent JSONL
+journals contain only typed fields, including classified network causes and OS
+codes; never turn raw provider/iroh formatting into an exported text log. Validate
+imported previous-run records against the same schemas. Preserve bounded rotation
+and the explicit clear action.
+
 Transport frame reads are not cancel safe: preserve the pending read across
 heartbeats and state notifications. Closing a room must stop its endpoint and
 workers without interrupting the host's ordinary playback.

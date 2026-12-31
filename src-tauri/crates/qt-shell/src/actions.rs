@@ -200,15 +200,19 @@ impl Backend {
                     }
                 }
             }
-            "diagnostics" | "export-diagnostics" | "copy-diagnostics" | "clear-diagnostics" => {
+            "diagnostics" | "export-diagnostics" | "copy-diagnostics" | "export-logs"
+            | "clear-diagnostics" => {
                 if action == "clear-diagnostics" {
                     self.player.diagnostics.clear();
+                    self.multi.trace.clear();
+                    self.logs.clear();
                 }
                 let player = self.player.snapshot().await;
                 let events = self.player.diagnostics.snapshot();
                 let view = self.owner.shared_snapshot();
                 let report = serde_json::to_string_pretty(&json!({
-                    "schema":2, "version":env!("CARGO_PKG_VERSION"),
+                    "schema":3,"runtimeLog":{"saved":self.logs.saved(),"previousRun":self.logs.previous()},
+                    "version":env!("CARGO_PKG_VERSION"),
                     "platform":std::env::consts::OS, "architecture":std::env::consts::ARCH,
                     "shell":"qt-quick", "audioEngine":"embedded-libmpv", "extractor":"native-rust",
                     "listening":self.player.listening.status(),
@@ -222,6 +226,28 @@ impl Backend {
                     "player":{"active":player.active,"paused":player.paused,"buffering":player.buffering},
                     "events":events
                 })).map_err(|_|"Не удалось подготовить отчёт")?;
+                self.logs.flush(events.clone(), self.multi.trace.snapshot());
+                if action == "export-logs" {
+                    let saved = dirs::download_dir().is_some_and(|dir| {
+                        self.logs
+                            .export(events.clone(), self.multi.trace.snapshot())
+                            .ok()
+                            .is_some_and(|bytes| {
+                                let stamp = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_nanos();
+                                neisora_core::api::private_write(
+                                    &dir.join(format!("neisora-logs-{stamp}.jsonl")),
+                                    &bytes,
+                                )
+                                .is_ok()
+                            })
+                    });
+                    state(
+                        json!({"notice":if saved {"Полный журнал сохранён в Загрузки"}else{"Не удалось сохранить файл. Скопируй отчёт."}}),
+                    );
+                }
                 if action == "export-diagnostics" {
                     if args["_account"] != self.api.session_generation().to_string() {
                         return Ok(());

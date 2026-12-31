@@ -3132,6 +3132,7 @@ dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
  "iroh",
+ "n0-error",
  "serde",
  "serde_json",
  "subtle",
@@ -3162,7 +3163,7 @@ dependencies = [
 
 [[package]]
 name = "neisora-qt"
-version = "2.1.0-alpha.4"
+version = "2.1.0-alpha.5"
 dependencies = [
  "ashpd",
  "dirs 5.0.1",
@@ -3179,7 +3180,7 @@ dependencies = [
 
 [[package]]
 name = "neisora-update"
-version = "2.1.0-alpha.4"
+version = "2.1.0-alpha.5"
 dependencies = [
  "neisora-core",
  "tauri-winres",

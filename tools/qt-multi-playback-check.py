@@ -47,7 +47,8 @@ FIXTURE=r'''
                     backend.command("next")
                     backend.command("seek",{value:25,generation:String(vm.playbackGeneration)})
                     backend.command("toggle")
-                } else if(command==="disconnect") backend.command("multi-fixture-disconnect")
+                } else if(command==="hold") backend.command("multi-fixture-hold")
+                else if(command==="disconnect") backend.command("multi-fixture-disconnect")
                 else if(command==="ban") backend.command("ban-artist",{key:"current",artist:"Synthetic fixture",generation:String(vm.playbackGeneration)})
                 else if(command==="unban") {backend.command("enable-bans",{enabled:false});backend.command("multi-resync")}
                 else if(command==="sleep") backend.command("sleep",{mode:"minutes",minutes:1})
@@ -65,7 +66,7 @@ FIXTURE=r'''
                 position:vm.position || 0,volume:vm.volume,paused:!!vm.paused,active:!!vm.active,
                 role:vm.multi?.role || "idle",connected:!!vm.multi?.connected,
                 members:vm.multi?.members?.length || 0,error:vm.multi?.error || "",
-                resolving:!!vm.resolving,suspended:!!vm.multi?.suspended
+                holding:!!vm.fixtureTransitionHeld,resolving:!!vm.resolving,suspended:!!vm.multi?.suspended
             }))
         }
     }
@@ -152,8 +153,12 @@ def run(binary,root,check_sleep=False):
         wait(lambda:snapshots.get('guest',{}).get('paused') and abs(snapshots['guest']['position']-6)<.25,'Guest personal checkpoint prepared')
         command(host='host')
         wait(lambda:bool(invite) and snapshots.get('host',{}).get('role')=='host','Host room created')
+        command(guest='hold')
+        wait(lambda:snapshots.get('guest',{}).get('holding'),'An old playback transition is pending')
+        joining=time.monotonic()
         command(guest='join',invitation=invite)
         wait(lambda:aligned() and snapshots['guest']['role']=='guest' and snapshots['guest']['connected'],'Two native players synchronized')
+        assert time.monotonic()-joining<15,"joining must cancel an old transition before acquiring its gate"
         assert abs(snapshots['host']['volume']-73)<.1 and abs(snapshots['guest']['volume']-41)<.1
         command(host='disconnect')
         wait(lambda:snapshots.get('guest',{}).get('sequence')==sequence and not snapshots['guest']['connected'],'Connection loss pauses the listener')

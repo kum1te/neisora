@@ -43,7 +43,25 @@ fixture=r"""
             case 13:soundShot("multi-error");break
             case 14:window.width=420;window.height=440;break
             case 15:soundCheck(d.height<=window.height,"small dialog fits");soundShot("multi-small");break
-            case 16:d.close();console.log("SOUND_DONE");Qt.quit()
+            case 16:d.close();backend.command("multi-leave");break
+            case 17:backend.command("diagnostics");break
+            case 18:{
+                if(!backend.state.diagnostics)return
+                const report=JSON.parse(backend.state.diagnostics)
+                soundCheck(report.schema===3,"detailed diagnostic schema")
+                soundCheck(report.multiListening.role==="idle","left failed session")
+                soundCheck(report.multiListening.lastFailure?.stage==="invitation","failure survives leaving the room")
+                soundCheck(report.multiListening.events.some(e=>e.outcome==="failed"),"connection timeline exported")
+                soundCheck(!backend.state.diagnostics.includes("neisora://listen/fixture"),"invitation content not exported")
+                backend.command("clear-diagnostics")
+                break
+            }
+            case 19:{
+                const report=JSON.parse(backend.state.diagnostics || "{}")
+                if(report.multiListening?.events?.length)return
+                soundCheck(!report.multiListening.lastFailure,"explicit clear resets connection failures")
+                console.log("SOUND_DONE");Qt.quit()
+            }
             }
             step++
         }

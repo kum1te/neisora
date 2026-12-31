@@ -56,6 +56,7 @@ struct Backup {
     duration: f64,
 }
 pub(super) struct Multi {
+    pub trace: neisora_multilistening::trace::Trace,
     pub revision: AtomicU64,
     pub changed: tokio::sync::Notify,
     pub suspended: AtomicBool,
@@ -75,6 +76,7 @@ impl Multi {
         let preferences = Preferences::load(directory);
         let status = preferences.idle();
         Self {
+            trace: Default::default(),
             revision: AtomicU64::new(0),
             changed: tokio::sync::Notify::new(),
             suspended: AtomicBool::new(false),
@@ -107,7 +109,13 @@ impl Multi {
             Some("relay") => "relay",
             _ => "unknown",
         };
-        json!({"role":role,"connected":status["connected"].as_bool().unwrap_or(false),
+        let events = self.trace.snapshot();
+        let last_failure = events
+            .iter()
+            .rev()
+            .find(|e| e.outcome == neisora_multilistening::trace::Outcome::Failed)
+            .cloned();
+        json!({"events":events,"lastFailure":last_failure,"role":role,"connected":status["connected"].as_bool().unwrap_or(false),
             "reconnecting":status["reconnecting"].as_bool().unwrap_or(false),
             "members":status["members"].as_array().map_or(0,|m|m.len().min(8)),
             "route":route,"latencyMs":status["latency"].as_u64().unwrap_or(0).min(30000),
@@ -267,6 +275,16 @@ impl Backend {
             self.multi.patch(json!({"suspended":false,"error":""}));
             return Ok(());
         }
+        use neisora_multilistening::trace::{Fault, Outcome, Stage};
+        let trace = self.multi.trace.session();
+        trace.event(
+            match action {
+                "multi-host" => Stage::HostRequested,
+                "multi-join" => Stage::JoinRequested,
+                _ => Stage::Leave,
+            },
+            Outcome::Started,
+        );
         let revision = args["_multi"].as_u64().unwrap_or_default();
         let _gate = self.multi.gate.lock().await;
         if self.multi.revision.load(Ordering::Acquire) != revision {
@@ -289,8 +307,9 @@ impl Backend {
             .trim()
             .to_owned();
         if name.is_empty() || !neisora_multilistening::protocol::text_valid(&name, 32) {
+            trace.fail(Stage::Settings, Fault::InvalidSettings);
             self.multi
-                .patch(json!({"error":"Имя должно содержать от 1 до 32 символов."}));
+                .patch(json!({"busy":false,"error":"Имя должно содержать от 1 до 32 символов."}));
             return Ok(());
         }
         let saved = self.multi.preferences.lock().unwrap().clone();
@@ -299,15 +318,22 @@ impl Backend {
             relays: args["relays"].as_str().unwrap_or(&saved.relays).to_owned(),
         };
         if !preferences.valid() {
+            trace.fail(Stage::Settings, Fault::InvalidSettings);
             self.multi.patch(json!({"error":"Укажи не больше четырёх HTTPS-адресов ретрансляторов без логина и параметров."}));
             return Ok(());
         }
+        trace.event(Stage::Settings, Outcome::Started);
         neisora_core::api::private_write(
             &self.directory.join("multilistening.json"),
             &serde_json::to_vec(&preferences)
                 .map_err(|_| "Не удалось сохранить настройки MultiListening")?,
-        )?;
-        let network = preferences.network();
+        )
+        .inspect_err(|_| trace.fail(Stage::Settings, Fault::Io))?;
+        trace.event(Stage::Settings, Outcome::Ready);
+        let network = Network {
+            trace: trace.clone(),
+            ..preferences.network()
+        };
         #[cfg(feature = "ui-fixtures")]
         let network = if self.multi_fixture.is_some() {
             Network {
@@ -365,7 +391,10 @@ impl Backend {
             });
             self.multi.workers.lock().unwrap().push(task.abort_handle());
         } else {
-            let invite = match Invitation::parse(args["invitation"].as_str().unwrap_or_default()) {
+            let invite = match Invitation::parse_traced(
+                args["invitation"].as_str().unwrap_or_default(),
+                &trace,
+            ) {
                 Ok(i) => i,
                 Err(e) => {
                     self.multi
@@ -396,12 +425,21 @@ impl Backend {
                 guest.close().await;
                 return Ok(());
             }
+            trace.event(Stage::LocalQueue, Outcome::Started);
+            // Cancel an older load before waiting for its transition gate.
+            self.playback.fetch_add(1, Ordering::AcqRel);
+            self.playback_changed.notify_waiters();
             self.save_checkpoint().await?;
             // Wait out already queued checkpoint writes before protecting the
             // personal session from room selections.
             {
                 let _checkpoint = self.checkpoint_gate.lock().await;
                 let _transition = self.transitions.lock().await;
+                if self.multi.revision.load(Ordering::Acquire) != revision {
+                    trace.event(Stage::LocalQueue, Outcome::Cancelled);
+                    guest.close().await;
+                    return Ok(());
+                }
                 let snapshot = self.owner.shared_snapshot();
                 let player = self.player.snapshot().await;
                 let restored = self
@@ -429,12 +467,23 @@ impl Backend {
                 self.multi.role.store(2, Ordering::Release);
                 self.playback.fetch_add(1, Ordering::AcqRel);
                 self.playback_changed.notify_waiters();
-                let _ = self.player.control("stop".into(), None).await;
+                trace.event(Stage::LocalStop, Outcome::Started);
+                if player.active || player.buffering {
+                    let result = self.player.control("stop".into(), None).await;
+                    if result.is_err() {
+                        trace.fail(Stage::LocalStop, Fault::Io);
+                    } else {
+                        trace.event(Stage::LocalStop, Outcome::Ready);
+                    }
+                } else {
+                    trace.event(Stage::LocalStop, Outcome::Ready);
+                }
                 self.owner.clear();
                 self.restored.lock().unwrap().take();
                 self.play_state(self.owner.playback_generation(),json!({"current":{},"active":false,"paused":true,"position":0,"duration":0,"resolving":false,"buffering":false,"playerStatus":""}));
                 self.queue();
             }
+            trace.event(Stage::LocalQueue, Outcome::Ready);
             *self.multi.active.lock().unwrap() = Some(Active::Guest(guest.clone()));
             self.multi.patch(json!({"role":"guest","busy":true,"connected":false,"members":[],"invite":"","suspended":false}));
             let mut changes = guest.state.clone();
@@ -444,6 +493,7 @@ impl Backend {
                 let mut advancing=false;
                 loop {
                     let status=changes.borrow_and_update().clone();
+                    let had_error=status.error.is_some();
                     let Some(this)=weak.upgrade() else {break};
                     if this.multi.revision.load(Ordering::Acquire)!=revision {break}
                     if let Some(sample)=&status.sample {
@@ -456,12 +506,21 @@ impl Backend {
                     advancing=status.sample.as_ref().is_some_and(|s|s.state.advancing());
                     *this.multi.latest.lock().unwrap()=status.sample.clone();
                     this.multi.patch(json!({"connected":status.connected,"reconnecting":status.reconnecting,
+                        "phase":status.phase,"attempt":status.attempt,"attemptLimit":2,
                         "busy":!status.connected && status.error.is_none(),"host":status.host,"members":status.members,
                         "error":status.error.map(|e|e.message()).unwrap_or(""),"latency":status.latency_ms,
                         "canRetry":matches!(status.error,Some(neisora_multilistening::transport::Error::Network|neisora_multilistening::transport::Error::Timeout|neisora_multilistening::transport::Error::Full)),
                         "route":if status.direct {"direct"} else {"relay"},"upcoming":status.queue}));
                     drop(this);
-                    if changes.changed().await.is_err() {break}
+                    if changes.changed().await.is_err() {
+                        if !had_error {
+                            if let Some(this)=weak.upgrade() {
+                                this.multi.trace.fail(Stage::Worker,Fault::WorkerStopped);
+                                this.multi.patch(json!({"busy":false,"connected":false,"error":"Рабочий поток соединения остановился. Перезайди в комнату."}));
+                            }
+                        }
+                        break
+                    }
                 }
             });
             let weak = Arc::downgrade(&self);
@@ -532,6 +591,8 @@ impl Backend {
         self.clone().leave_multi_inner().await;
     }
     async fn leave_multi_inner(self: Arc<Self>) {
+        use neisora_multilistening::trace::{Outcome, Stage};
+        self.multi.trace.event(Stage::Closed, Outcome::Started);
         for worker in self.multi.workers.lock().unwrap().drain(..) {
             worker.abort();
         }
@@ -580,6 +641,7 @@ impl Backend {
         *self.multi.status.lock().unwrap() = self.multi.preferences.lock().unwrap().idle();
         self.multi.publish();
         state(json!({"multiCopied":false}));
+        self.multi.trace.event(Stage::Closed, Outcome::Ready);
     }
 }
 

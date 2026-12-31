@@ -263,7 +263,7 @@ def run(binary, root):
     assert blocking.returncode == 0 and b'NEISORA_BLOCKING_DONE' in blocking.stderr, blocking.stderr[-1200:]
     report, = downloads.glob('neisora-*.json')
     contents = report.read_text()
-    assert json.loads(contents)['schema'] == 2
+    assert json.loads(contents)['schema'] == 3
     assert all(value not in contents for value in ('smoke.wav', 'local:', str(root), 'https://'))
     print('Blocked repeats, temporary disable, re-enable, removal and JSON export passed')
     main.write_text(template[:-1] + BLOCKING.replace(

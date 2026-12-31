@@ -15,6 +15,12 @@ ScrollView {
     ScrollBar.horizontal.policy:ScrollBar.AlwaysOff
     readonly property var diagnosticEvents:vm.diagnosticEvents || []
     readonly property string diagnosticSummary:{
+        try {
+            const report=JSON.parse(vm.diagnostics || "{}")
+            const failure=report.multiListening?.lastFailure || report.runtimeLog?.previousRun?.slice().reverse().find(e=>e.subsystem==="multi_listening" && e.event?.outcome==="failed")?.event
+            if(failure)return "MultiListening: "+failure.stage+" — "+(failure.detail?.fault || "unknown")+
+                (failure.detail?.osCode ? " ("+failure.detail.osCode+")" : "")+"."
+        }catch(e){}
         let last=null
         for(let event of diagnosticEvents)if(event.outcome==="failed")last=event
         if(!last)return Theme.t("Сбоев воспроизведения в журнале этой сессии нет.")
@@ -281,13 +287,14 @@ ScrollView {
         Section {
             objectName:"diagnosticsSection";heading: Theme.t("Диагностика");glyph:"activity"; description: Theme.t("Поможет разобраться, почему музыка не запускается или прерывается.")
             T {Layout.fillWidth:true;visible:!!page.vm.diagnostics;text:page.diagnosticSummary;font.pixelSize:12;wrapMode:Text.WordWrap;elide:Text.ElideNone;cssLineHeight:1.8}
-            T { Layout.fillWidth:true; text:Theme.t("Состояние приложения и до 256 последних событий. Без названий треков, истории, cookies, адресов потоков и путей к файлам. Ничего не отправляется автоматически."); font.pixelSize:12;wrapMode:Text.WordWrap;elide:Text.ElideNone;cssLineHeight:1.8;color:Theme.muted }
+            T { Layout.fillWidth:true; text:Theme.t("Состояние приложения и подробные этапы подключения. Полный журнал текущего и предыдущего запуска сохраняется автоматически. Его можно выгрузить в JSONL и приложить к сообщению об ошибке."); font.pixelSize:12;wrapMode:Text.WordWrap;elide:Text.ElideNone;cssLineHeight:1.8;color:Theme.muted }
             Flow {
                 Layout.fillWidth:true;spacing:6
+                UiButton {objectName:"exportRuntimeLogs";text:Theme.t("Сохранить полный журнал");onClicked:backend.command("export-logs")}
                 UiButton {text:Theme.t("Сохранить JSON в Загрузки");enabled:!!page.vm.diagnostics;onClicked:backend.command("export-diagnostics")}
                 UiButton { text:page.vm.diagnosticsCopied ? Theme.t("Скопировано") : Theme.t("Скопировать отчёт");icon.source:"qrc:/icons/copy.svg";icon.width:16;icon.height:16; enabled:!!page.vm.diagnostics; onClicked:backend.command("copy-diagnostics") }
                 IconButton { glyph:"refresh"; text:Theme.t("Обновить отчёт"); onClicked:backend.command("diagnostics") }
-                IconButton { glyph:"trash"; text:Theme.t("Очистить журнал");enabled:page.diagnosticEvents.length>0; onClicked:backend.command("clear-diagnostics") }
+                IconButton { glyph:"trash"; text:Theme.t("Очистить журнал");enabled:!!page.vm.diagnostics; onClicked:backend.command("clear-diagnostics") }
             }
             DisclosureButton {text:Theme.t("Посмотреть отчёт");expanded:diagnosticPreview.visible; onClicked:{backend.command("diagnostics");diagnosticPreview.visible=!diagnosticPreview.visible} }
             UiScrollView { id:diagnosticPreview; visible:false; Layout.fillWidth:true; Layout.preferredHeight:250;contentWidth:availableWidth;padding:14

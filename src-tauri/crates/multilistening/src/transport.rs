@@ -1,9 +1,14 @@
-use crate::{protocol::*, sync::Sample};
+use crate::{
+    protocol::*,
+    sync::Sample,
+    trace::{Detail, Fault, Outcome, Stage, Trace},
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use iroh::{
     endpoint::{presets, Connection, QuicTransportConfig, VarInt},
-    Endpoint, EndpointAddr, RelayMode, RelayProtocolVersion,
+    Endpoint, EndpointAddr, RelayMode, RelayProtocolVersion, Watcher,
 };
+use n0_error::StackError;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -29,6 +34,7 @@ const REMOVED: u32 = 8;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Error {
     Network,
+    Relay,
     Timeout,
     Invitation,
     Protocol,
@@ -37,8 +43,21 @@ pub enum Error {
     Ended,
 }
 impl Error {
+    pub fn fault(self) -> Fault {
+        match self {
+            Self::Network => Fault::Connection,
+            Self::Relay => Fault::NoRelay,
+            Self::Timeout => Fault::Timeout,
+            Self::Invitation => Fault::Authentication,
+            Self::Protocol => Fault::Protocol,
+            Self::Full => Fault::RoomFull,
+            Self::Removed => Fault::Removed,
+            Self::Ended => Fault::Closed,
+        }
+    }
     pub fn message(self) -> &'static str {
         match self {
+            Self::Relay => "Не удалось подключиться к ретранслятору. Комната не создана. Проверь журнал соединения.",
             Self::Network => "Не удалось подключиться к комнате. Проверь интернет и приглашение.",
             Self::Timeout => "Комната не ответила вовремя. Попробуй подключиться ещё раз.",
             Self::Invitation => "Приглашение недействительно или больше не работает.",
@@ -58,6 +77,7 @@ type Result<T> = std::result::Result<T, Error>;
 /// for every room and never saved to the application profile.
 #[derive(Clone, Default)]
 pub struct Network {
+    pub trace: Trace,
     pub relays: Vec<String>,
     #[cfg(any(test, feature = "test-utils"))]
     pub loopback: bool,
@@ -78,7 +98,9 @@ impl Network {
         Ok(())
     }
     async fn bind(&self) -> Result<Endpoint> {
-        self.validate()?;
+        self.trace.event(Stage::Bind, Outcome::Started);
+        self.validate()
+            .inspect_err(|_| self.trace.fail(Stage::Settings, Fault::InvalidSettings))?;
         let mut b = Endpoint::builder(presets::Minimal)
             .alpns(vec![ALPN.to_vec()])
             .transport_config(
@@ -128,10 +150,20 @@ impl Network {
         if self.relay_only {
             b = b.clear_ip_transports();
         }
-        timeout(Duration::from_secs(12), b.bind())
-            .await
-            .map_err(|_| Error::Timeout)?
-            .map_err(|_| Error::Network)
+        match timeout(Duration::from_secs(12), b.bind()).await {
+            Err(_) => {
+                self.trace.fail(Stage::Bind, Fault::Timeout);
+                Err(Error::Timeout)
+            }
+            Ok(Err(error)) => {
+                self.trace.error(Stage::Bind, &error);
+                Err(Error::Network)
+            }
+            Ok(Ok(endpoint)) => {
+                self.trace.event(Stage::Bind, Outcome::Ready);
+                Ok(endpoint)
+            }
+        }
     }
 }
 fn relay_valid(u: &url::Url) -> bool {
@@ -144,6 +176,20 @@ fn relay_valid(u: &url::Url) -> bool {
         && u.path() == "/"
         && u.as_str().len() <= 512
 }
+fn bounded_address(address: EndpointAddr) -> EndpointAddr {
+    let mut out = EndpointAddr::new(address.id);
+    for relay in address.relay_urls().take(4) {
+        out = out.with_relay_url(relay.clone());
+    }
+    for ip in address
+        .ip_addrs()
+        .filter(|a| !a.ip().is_unspecified() && !a.ip().is_multicast() && a.port() != 0)
+        .take(12)
+    {
+        out = out.with_ip_addr(*ip);
+    }
+    out
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Invitation {
@@ -153,21 +199,40 @@ pub struct Invitation {
 }
 impl Invitation {
     pub fn parse(raw: &str) -> Result<Self> {
-        let encoded = raw
-            .trim()
-            .strip_prefix(INVITE_PREFIX)
-            .ok_or(Error::Invitation)?;
+        Self::parse_traced(raw, &Trace::default())
+    }
+    pub fn parse_traced(raw: &str, trace: &Trace) -> Result<Self> {
+        trace.record(
+            Stage::Invitation,
+            Outcome::Started,
+            Detail {
+                value: Some(raw.len() as u64),
+                ..Default::default()
+            },
+        );
+        let encoded = raw.trim().strip_prefix(INVITE_PREFIX).ok_or_else(|| {
+            trace.fail(Stage::Invitation, Fault::InvitePrefix);
+            Error::Invitation
+        })?;
         if encoded.len() > 8192 {
+            trace.fail(Stage::Invitation, Fault::InviteSize);
             return Err(Error::Invitation);
         }
-        let bytes = URL_SAFE_NO_PAD
-            .decode(encoded)
-            .map_err(|_| Error::Invitation)?;
-        let this: Self = serde_json::from_slice(&bytes).map_err(|_| Error::Invitation)?;
-        if this.version != VERSION
-            || URL_SAFE_NO_PAD
-                .decode(&this.token)
-                .map_or(true, |t| t.len() != 32)
+        let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| {
+            trace.fail(Stage::Invitation, Fault::InviteEncoding);
+            Error::Invitation
+        })?;
+        let this: Self = serde_json::from_slice(&bytes).map_err(|_| {
+            trace.fail(Stage::Invitation, Fault::InviteSchema);
+            Error::Invitation
+        })?;
+        if this.version != VERSION {
+            trace.fail(Stage::Invitation, Fault::InviteVersion);
+            return Err(Error::Invitation);
+        }
+        if URL_SAFE_NO_PAD
+            .decode(&this.token)
+            .map_or(true, |t| t.len() != 32)
             || this.address.addrs.is_empty()
             || this.address.addrs.len() > 16
             || this.address.relay_urls().any(|u| !relay_valid(u))
@@ -176,8 +241,18 @@ impl Invitation {
                 .ip_addrs()
                 .any(|a| a.port() == 0 || a.ip().is_unspecified() || a.ip().is_multicast())
         {
+            trace.fail(Stage::Invitation, Fault::InviteAddress);
             return Err(Error::Invitation);
         }
+        trace.record(
+            Stage::Invitation,
+            Outcome::Ready,
+            Detail {
+                relay_count: Some(this.address.relay_urls().count() as u16),
+                direct_addresses: Some(this.address.ip_addrs().count() as u16),
+                ..Default::default()
+            },
+        );
         Ok(this)
     }
     pub fn encode(&self) -> Result<String> {
@@ -201,9 +276,27 @@ async fn write<W: AsyncWrite + Unpin, T: Serialize>(writer: &mut W, value: &T) -
     .await
     .map_err(|_| Error::Timeout)?
 }
+#[cfg(test)]
 async fn read<R: AsyncRead + Unpin, T: DeserializeOwned>(reader: &mut R) -> Result<T> {
+    read_traced(reader, None).await
+}
+async fn read_traced<R: AsyncRead + Unpin, T: DeserializeOwned>(
+    reader: &mut R,
+    trace: Option<&Trace>,
+) -> Result<T> {
     let size = reader.read_u32().await.map_err(|_| Error::Network)? as usize;
     if size == 0 || size > MAX_FRAME {
+        if let Some(trace) = trace {
+            trace.record(
+                Stage::Frame,
+                Outcome::Failed,
+                Detail {
+                    fault: Some(Fault::FrameSize),
+                    value: Some(size as u64),
+                    ..Default::default()
+                },
+            );
+        }
         return Err(Error::Protocol);
     }
     let mut bytes = vec![0; size];
@@ -211,7 +304,59 @@ async fn read<R: AsyncRead + Unpin, T: DeserializeOwned>(reader: &mut R) -> Resu
         .read_exact(&mut bytes)
         .await
         .map_err(|_| Error::Network)?;
-    serde_json::from_slice(&bytes).map_err(|_| Error::Protocol)
+    serde_json::from_slice(&bytes).map_err(|_| {
+        if let Some(trace) = trace {
+            trace.fail(Stage::Frame, Fault::Protocol);
+        }
+        Error::Protocol
+    })
+}
+struct RelayMonitor(JoinHandle<()>);
+impl Drop for RelayMonitor {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+fn relay_monitor(endpoint: Endpoint, trace: Trace) -> RelayMonitor {
+    RelayMonitor(tokio::spawn(async move {
+        let mut watcher = endpoint.home_relay_status();
+        loop {
+            let statuses = watcher.get();
+            let connected = statuses.iter().filter(|s| s.is_connected()).count();
+            trace.record(
+                Stage::Relay,
+                if connected > 0 {
+                    Outcome::Ready
+                } else {
+                    Outcome::Waiting
+                },
+                Detail {
+                    relay_count: Some(statuses.len() as u16),
+                    connected_relays: Some(connected as u16),
+                    ..Default::default()
+                },
+            );
+            for (slot, status) in statuses.iter().enumerate() {
+                let mut detail = if status.auth_denied_reason().is_some() {
+                    Some(Detail::fault(Fault::RelayAuth))
+                } else if status.is_protocol_incompatible() {
+                    Some(Detail::fault(Fault::RelayProtocol))
+                } else {
+                    status
+                        .last_error()
+                        .map(|error| Detail::error(error.as_std()))
+                };
+                if let Some(detail) = detail.as_mut() {
+                    detail.relay_slot = Some(slot.min(255) as u8);
+                    trace.record(Stage::Relay, Outcome::Failed, detail.clone());
+                }
+            }
+            tokio::select! {
+                _=endpoint.closed()=>break,
+                changed=watcher.updated()=>if changed.is_err(){break},
+            }
+        }
+    }))
 }
 #[derive(Clone)]
 struct Stamped {
@@ -219,6 +364,7 @@ struct Stamped {
     at: Instant,
 }
 struct HostData {
+    trace: Trace,
     sample: watch::Sender<Stamped>,
     queue: watch::Sender<(u64, Vec<Track>)>,
     members: watch::Sender<Vec<Member>>,
@@ -258,6 +404,7 @@ impl Drop for Presence {
     }
 }
 pub struct Host {
+    _relay_monitor: RelayMonitor,
     endpoint: Endpoint,
     data: Arc<HostData>,
     invitation: Invitation,
@@ -269,22 +416,43 @@ impl Host {
             return Err(Error::Protocol);
         }
         let endpoint = network.bind().await?;
+        let relay_monitor = relay_monitor(endpoint.clone(), network.trace.clone());
         // A missing public relay does not disable direct/local connections.
         #[cfg(any(test, feature = "test-utils"))]
         let wait = !network.loopback;
         #[cfg(not(any(test, feature = "test-utils")))]
         let wait = true;
         if wait {
-            let _ = timeout(Duration::from_secs(10), endpoint.online()).await;
+            network.trace.event(Stage::RelayReady, Outcome::Started);
+            if timeout(Duration::from_secs(20), endpoint.online())
+                .await
+                .is_err()
+            {
+                network.trace.fail(Stage::RelayReady, Fault::NoRelay);
+                endpoint.close().await;
+                return Err(Error::Relay);
+            }
+            network.trace.event(Stage::RelayReady, Outcome::Ready);
         }
         let mut token = [0; 32];
         getrandom::fill(&mut token).map_err(|_| Error::Network)?;
         let invitation = Invitation {
             version: VERSION,
-            address: endpoint.addr(),
+            address: bounded_address(endpoint.addr()),
             token: URL_SAFE_NO_PAD.encode(token),
         };
+        network.trace.record(
+            Stage::InviteReady,
+            Outcome::Ready,
+            Detail {
+                value: invitation.encode().ok().map(|s| s.len() as u64),
+                relay_count: Some(invitation.address.relay_urls().count() as u16),
+                direct_addresses: Some(invitation.address.ip_addrs().count() as u16),
+                ..Default::default()
+            },
+        );
         let data = Arc::new(HostData {
+            trace: network.trace.clone(),
             sample: watch::channel(Stamped {
                 state: initial,
                 at: Instant::now(),
@@ -311,17 +479,31 @@ impl Host {
                         let d=shared.clone();
                         tasks.spawn(async move {
                             let _permit=permit;
-                            if let Ok(Ok(conn))=timeout(Duration::from_secs(6),incoming).await {
-                                let result=serve(conn.clone(),d).await;
-                                if result.is_err() {conn.close(1u32.into(),b"closed");}
+                            d.trace.event(Stage::Accept,Outcome::Started);
+                            match timeout(Duration::from_secs(6),incoming).await {
+                                Ok(Ok(conn))=>{
+                                    d.trace.event(Stage::Accept,Outcome::Ready);
+                                    let result=serve(conn.clone(),d.clone()).await;
+                                    if let Err(error)=result {
+                                        let graceful=matches!(conn.close_reason(),Some(iroh::endpoint::ConnectionError::LocallyClosed))
+                                            || matches!(conn.close_reason(),Some(iroh::endpoint::ConnectionError::ApplicationClosed(ref reason)) if reason.error_code==0u32.into());
+                                        if graceful {d.trace.event(Stage::Closed,Outcome::Ready);}
+                                        else {d.trace.fail(Stage::Stream,error.fault());conn.close(1u32.into(),b"closed");}
+                                    }
+                                }
+                                Ok(Err(error))=>d.trace.error(Stage::Accept,&error),
+                                Err(_)=>d.trace.fail(Stage::Accept,Fault::Timeout),
                             }
                         });
                     }
-                    _=tasks.join_next(),if !tasks.is_empty()=>{}
+                    result=tasks.join_next(),if !tasks.is_empty()=>{
+                        if matches!(result,Some(Err(ref error)) if error.is_panic()) {shared.trace.fail(Stage::Worker,Fault::WorkerStopped);}
+                    }
                 }
             }
         });
         Ok(Self {
+            _relay_monitor: relay_monitor,
             endpoint,
             data,
             invitation,
@@ -329,10 +511,12 @@ impl Host {
         })
     }
     pub fn invitation(&self) -> Result<String> {
-        self.invitation.encode()
+        let mut invite = self.invitation.clone();
+        invite.address = bounded_address(self.endpoint.addr());
+        invite.encode()
     }
     pub fn has_relay(&self) -> bool {
-        self.invitation.address.relay_urls().next().is_some()
+        self.endpoint.addr().relay_urls().next().is_some()
     }
     pub fn members(&self) -> watch::Receiver<Vec<Member>> {
         self.data.members.subscribe()
@@ -390,13 +574,17 @@ impl Drop for Host {
 }
 
 async fn serve(conn: Connection, data: Arc<HostData>) -> Result<()> {
+    data.trace.event(Stage::Hello, Outcome::Started);
     let (mut send, mut recv) = timeout(Duration::from_secs(5), conn.accept_bi())
         .await
         .map_err(|_| Error::Timeout)?
         .map_err(|_| Error::Network)?;
-    let hello: ClientMessage = timeout(Duration::from_secs(5), read(&mut recv))
-        .await
-        .map_err(|_| Error::Timeout)??;
+    let hello: ClientMessage = timeout(
+        Duration::from_secs(5),
+        read_traced(&mut recv, Some(&data.trace)),
+    )
+    .await
+    .map_err(|_| Error::Timeout)??;
     let (version, token, name) = match hello {
         ClientMessage::Hello {
             version,
@@ -416,11 +604,13 @@ async fn serve(conn: Connection, data: Arc<HostData>) -> Result<()> {
         None
     };
     if let Some(reason) = rejection {
+        data.trace.fail(Stage::Hello, rejected(reason).fault());
         write(&mut send, &ServerMessage::Rejected { reason }).await?;
         let _ = send.finish();
         let _ = timeout(Duration::from_secs(3), conn.closed()).await;
         return Ok(());
     }
+    data.trace.event(Stage::Hello, Outcome::Ready);
     let id = (data.member_sequence.fetch_add(1, Ordering::Relaxed) + 1).to_string();
     let accepted = {
         let mut connections = data.connections.lock().unwrap();
@@ -450,6 +640,7 @@ async fn serve(conn: Connection, data: Arc<HostData>) -> Result<()> {
     data.members
         .send_modify(|members| members.push(Member { id, name }));
     let members = data.members.borrow().clone();
+    data.trace.event(Stage::Welcome, Outcome::Started);
     write(
         &mut send,
         &ServerMessage::Welcome {
@@ -468,7 +659,10 @@ async fn serve(conn: Connection, data: Arc<HostData>) -> Result<()> {
     let mut last_ping = Instant::now() - Duration::from_secs(1);
     loop {
         // Keep a partially read frame alive across watch notifications.
-        let next = timeout(Duration::from_secs(8), read::<_, ClientMessage>(&mut recv));
+        let next = timeout(
+            Duration::from_secs(8),
+            read_traced::<_, ClientMessage>(&mut recv, Some(&data.trace)),
+        );
         tokio::pin!(next);
         loop {
             tokio::select! {
@@ -504,6 +698,8 @@ async fn serve(conn: Connection, data: Arc<HostData>) -> Result<()> {
 
 #[derive(Clone, Debug)]
 pub struct GuestState {
+    pub phase: Stage,
+    pub attempt: u8,
     pub connected: bool,
     pub reconnecting: bool,
     pub error: Option<Error>,
@@ -517,6 +713,8 @@ pub struct GuestState {
 impl Default for GuestState {
     fn default() -> Self {
         Self {
+            phase: Stage::Connect,
+            attempt: 0,
             connected: false,
             reconnecting: false,
             error: None,
@@ -530,6 +728,7 @@ impl Default for GuestState {
     }
 }
 pub struct Guest {
+    _relay_monitor: RelayMonitor,
     endpoint: Endpoint,
     pub state: watch::Receiver<GuestState>,
     retry: watch::Sender<u64>,
@@ -541,14 +740,34 @@ impl Guest {
             return Err(Error::Protocol);
         }
         let endpoint = network.bind().await?;
+        let relay_monitor = relay_monitor(endpoint.clone(), network.trace.clone());
+        let trace = network.trace.clone();
         let (sender, state) = watch::channel(GuestState::default());
         let ep = endpoint.clone();
         let (retry, mut retries) = watch::channel(0u64);
         let task = tokio::spawn(async move {
             let mut attempt = 0;
+            let mut deadline = Instant::now() + Duration::from_secs(35);
             loop {
                 let started = Instant::now();
-                let result = guest_connection(&ep, &invitation, &name, &sender).await;
+                sender.send_modify(|s| {
+                    s.phase = Stage::Connect;
+                    s.attempt = attempt + 1;
+                });
+                trace.record(
+                    Stage::Connect,
+                    Outcome::Started,
+                    Detail {
+                        attempt: Some(attempt + 1),
+                        limit: Some(2),
+                        ..Default::default()
+                    },
+                );
+                let result =
+                    guest_connection(&ep, &invitation, &name, &sender, &trace, deadline).await;
+                if sender.borrow().connected {
+                    deadline = Instant::now() + Duration::from_secs(35);
+                }
                 if sender.borrow().connected && started.elapsed() > Duration::from_secs(8) {
                     attempt = 0;
                 }
@@ -562,7 +781,29 @@ impl Guest {
                         | Error::Protocol
                 );
                 attempt += 1;
-                if terminal || attempt >= 4 {
+                let mut detail = trace.recent_failure().unwrap_or_default();
+                if error == Error::Ended {
+                    detail = Detail::default();
+                } else if detail.fault.is_none() {
+                    detail.fault = Some(error.fault());
+                }
+                detail.attempt = Some(attempt);
+                detail.limit = Some(2);
+                detail.duration_ms = Some(started.elapsed().as_millis() as u64);
+                trace.record(
+                    if error == Error::Ended {
+                        Stage::Closed
+                    } else {
+                        Stage::Connect
+                    },
+                    if error == Error::Ended {
+                        Outcome::Ready
+                    } else {
+                        Outcome::Failed
+                    },
+                    detail,
+                );
+                if terminal || attempt >= 2 || Instant::now() >= deadline {
                     sender.send_modify(|s| {
                         s.connected = false;
                         s.reconnecting = false;
@@ -573,6 +814,8 @@ impl Guest {
                         && retries.changed().await.is_ok()
                     {
                         attempt = 0;
+                        deadline = Instant::now() + Duration::from_secs(35);
+                        trace.event(Stage::Retry, Outcome::Started);
                         sender.send_modify(|s| {
                             s.error = None;
                             s.reconnecting = true;
@@ -586,10 +829,20 @@ impl Guest {
                     s.reconnecting = true;
                     s.sample = None;
                 });
-                tokio::time::sleep(Duration::from_millis(500 * (1 << attempt))).await;
+                trace.record(
+                    Stage::Retry,
+                    Outcome::Waiting,
+                    Detail {
+                        attempt: Some(attempt + 1),
+                        limit: Some(2),
+                        ..Default::default()
+                    },
+                );
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
         Ok(Self {
+            _relay_monitor: relay_monitor,
             endpoint,
             state,
             retry,
@@ -615,22 +868,38 @@ async fn guest_connection(
     invite: &Invitation,
     name: &str,
     sender: &watch::Sender<GuestState>,
+    trace: &Trace,
+    deadline: Instant,
 ) -> Result<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
     let conn = timeout(
-        Duration::from_secs(20),
+        remaining.min(Duration::from_secs(15)),
         ep.connect(invite.address.clone(), ALPN),
     )
     .await
-    .map_err(|_| Error::Timeout)?
-    .map_err(|_| Error::Network)?;
-    let result = guest_stream(&conn, invite, name, sender).await;
+    .map_err(|_| {
+        trace.fail(Stage::Connect, Fault::Timeout);
+        Error::Timeout
+    })?
+    .map_err(|error| {
+        trace.error(Stage::Connect, &error);
+        Error::Network
+    })?;
+    trace.event(Stage::Connect, Outcome::Ready);
+    sender.send_modify(|s| s.phase = Stage::Hello);
+    let result = guest_stream(&conn, invite, name, sender, trace, deadline).await;
     if let Some(iroh::endpoint::ConnectionError::ApplicationClosed(reason)) = conn.close_reason() {
         if reason.error_code == ENDED.into() {
+            trace.event(Stage::Closed, Outcome::Ready);
             return Err(Error::Ended);
         }
         if reason.error_code == REMOVED.into() {
+            trace.fail(Stage::Closed, Fault::Removed);
             return Err(Error::Removed);
         }
+    }
+    if let Some(reason) = conn.close_reason() {
+        trace.error(Stage::Closed, &reason);
     }
     conn.close(0u32.into(), b"left");
     result
@@ -640,8 +909,15 @@ async fn guest_stream(
     invite: &Invitation,
     name: &str,
     sender: &watch::Sender<GuestState>,
+    trace: &Trace,
+    deadline: Instant,
 ) -> Result<()> {
-    let (mut send, mut recv) = conn.open_bi().await.map_err(|_| Error::Network)?;
+    trace.event(Stage::Stream, Outcome::Started);
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|error| {
+        trace.error(Stage::Stream, &error);
+        Error::Network
+    })?;
+    trace.event(Stage::Hello, Outcome::Started);
     write(
         &mut send,
         &ClientMessage::Hello {
@@ -651,21 +927,38 @@ async fn guest_stream(
         },
     )
     .await?;
-    let welcome: ServerMessage = timeout(Duration::from_secs(6), read(&mut recv))
-        .await
-        .map_err(|_| Error::Timeout)??;
+    trace.event(Stage::Hello, Outcome::Ready);
+    trace.event(Stage::Welcome, Outcome::Started);
+    let welcome: ServerMessage = timeout(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(6)),
+        read_traced(&mut recv, Some(trace)),
+    )
+    .await
+    .map_err(|_| {
+        trace.fail(Stage::Welcome, Fault::Timeout);
+        Error::Timeout
+    })??;
     if !welcome.valid() {
         return Err(Error::Protocol);
     }
     match welcome {
-        ServerMessage::Welcome { host, members, .. } => sender.send_modify(|s| {
-            s.host = host;
-            s.members = members;
-            s.connected = true;
-            s.reconnecting = false;
-            s.error = None;
-        }),
-        ServerMessage::Rejected { reason } => return Err(rejected(reason)),
+        ServerMessage::Welcome { host, members, .. } => {
+            trace.event(Stage::Welcome, Outcome::Ready);
+            sender.send_modify(|s| {
+                s.phase = Stage::FirstState;
+                s.host = host;
+                s.members = members;
+                s.connected = true;
+                s.reconnecting = false;
+                s.error = None;
+            })
+        }
+        ServerMessage::Rejected { reason } => {
+            trace.fail(Stage::Welcome, rejected(reason).fault());
+            return Err(rejected(reason));
+        }
         _ => return Err(Error::Protocol),
     }
     let mut timer = tokio::time::interval(Duration::from_secs(1));
@@ -673,8 +966,13 @@ async fn guest_stream(
     let mut nonce = 0u64;
     let mut pending = None;
     let mut latency = Duration::ZERO;
+    let mut first = true;
+    let mut last_route = None;
     loop {
-        let next = timeout(Duration::from_secs(8), read::<_, ServerMessage>(&mut recv));
+        let next = timeout(
+            Duration::from_secs(8),
+            read_traced::<_, ServerMessage>(&mut recv, Some(trace)),
+        );
         tokio::pin!(next);
         loop {
             tokio::select! {
@@ -692,6 +990,8 @@ async fn guest_stream(
                             }
                             let sample=Sample{state,received:Instant::now(),age:Duration::from_millis(age_ms),latency};
                             let direct=conn.paths().iter().any(|p|p.is_selected() && p.is_ip());
+                            if first {trace.event(Stage::FirstState,Outcome::Ready);first=false;}
+                            if last_route!=Some(direct) {trace.record(Stage::Route,Outcome::Changed,Detail{direct:Some(direct),..Default::default()});last_route=Some(direct);}
                             sender.send_modify(|s|{s.sample=Some(sample);s.direct=direct;s.latency_ms=(latency.as_millis()*2) as u64;});
                         }
                         ServerMessage::Queue{tracks,..}=>sender.send_modify(|s|s.queue=tracks),
@@ -723,6 +1023,7 @@ mod tests {
             relays: vec![],
             loopback: true,
             relay_only: false,
+            ..Default::default()
         }
     }
     fn sample() -> Snapshot {
@@ -888,10 +1189,25 @@ mod tests {
     #[tokio::test]
     #[ignore = "connects to public iroh development relays; no audio or account data"]
     async fn public_relay_only_connection_without_direct_ip_transport() {
+        struct DumpOnFailure(Trace);
+        impl Drop for DumpOnFailure {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    eprintln!(
+                        "PUBLIC_RELAY_TRACE {}",
+                        serde_json::to_string(&self.0.snapshot()).unwrap()
+                    );
+                }
+            }
+        }
+        let trace = Trace::default();
+        let _diagnostic = DumpOnFailure(trace.clone());
         let network = Network {
+            trace,
             relays: vec![],
             loopback: false,
             relay_only: true,
+            ..Default::default()
         };
         let host = Host::create(&network, "Fixture host".into(), sample())
             .await
@@ -926,5 +1242,75 @@ mod tests {
         .await;
         guest.close().await;
         host.close().await;
+    }
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+    #[tokio::test]
+    async fn malformed_invitation_leaves_a_reason_without_keeping_its_contents() {
+        let trace = Trace::default();
+        assert!(
+            Invitation::parse_traced("neisora://listen/private-invalid-token", &trace).is_err()
+        );
+        let events = trace.snapshot();
+        assert!(events
+            .iter()
+            .any(|e| e.stage == Stage::Invitation && e.outcome == Outcome::Failed));
+        let text = serde_json::to_string(&events).unwrap();
+        assert!(!text.contains("private-invalid-token"));
+    }
+    #[tokio::test]
+    async fn expired_connection_deadline_is_reported_at_the_connect_stage() {
+        let network = Network {
+            loopback: true,
+            ..Default::default()
+        };
+        let endpoint = network.bind().await.unwrap();
+        let other = network.bind().await.unwrap();
+        let invite = Invitation {
+            version: VERSION,
+            address: other.addr(),
+            token: URL_SAFE_NO_PAD.encode([1; 32]),
+        };
+        let trace = Trace::default();
+        let (sender, _) = watch::channel(GuestState::default());
+        let result = guest_connection(
+            &endpoint,
+            &invite,
+            "Fixture",
+            &sender,
+            &trace,
+            Instant::now(),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(trace
+            .snapshot()
+            .iter()
+            .any(|e| e.stage == Stage::Connect && e.outcome == Outcome::Failed));
+        endpoint.close().await;
+        other.close().await;
+    }
+    #[tokio::test]
+    async fn exported_invitation_is_bounded_even_with_many_network_adapters() {
+        let network = Network {
+            loopback: true,
+            ..Default::default()
+        };
+        let endpoint = network.bind().await.unwrap();
+        let mut address = EndpointAddr::new(endpoint.id());
+        for i in 1..40u8 {
+            address = address.with_ip_addr(std::net::SocketAddr::from(([10, 0, 0, i], 12345)));
+        }
+        let invite = Invitation {
+            version: VERSION,
+            address: bounded_address(address),
+            token: URL_SAFE_NO_PAD.encode([1; 32]),
+        };
+        assert!(invite.address.addrs.len() <= 16);
+        assert!(Invitation::parse(&invite.encode().unwrap()).is_ok());
+        endpoint.close().await;
     }
 }

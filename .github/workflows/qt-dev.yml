@@ -4,6 +4,10 @@ on:
     branches: [dev]
   workflow_dispatch:
     inputs:
+      probe_relay:
+        description: Probe public relay connectivity with synthetic peers
+        type: boolean
+        default: false
       windows_only:
         description: Build only Windows packages
         type: boolean
@@ -77,6 +81,10 @@ jobs:
         run: ./target/debug/neisora-qt --version
       - name: Test native services and Qt adapter
         run: cargo test --no-fail-fast --locked --manifest-path src-tauri/Cargo.toml -p neisora-core -p neisora-player -p neisora-qt -p neisora-login -p neisora-update -p neisora-multilistening -- --test-threads=1
+      - name: Probe public relay connectivity
+        if: inputs.probe_relay
+        continue-on-error: true
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p neisora-multilistening public_relay_only -- --ignored --nocapture
       - name: Test blank-page recovery in WebKitGTK
         if: runner.os == 'Linux'
         run: xvfb-run -a dbus-run-session -- cargo test --locked --manifest-path src-tauri/Cargo.toml -p neisora-login blank_document_recovers -- --ignored --test-threads=1
@@ -97,11 +105,11 @@ jobs:
         with:
           name: neisora-${{ matrix.platform }}
           path: |
-            neisora-2.1.0-alpha.4-*.tar.gz
-            neisora-2.1.0-alpha.4-*.exe
-            neisora-2.1.0-alpha.4-*.zip
-            neisora-2.1.0-alpha.4-*.AppImage
-            neisora-2.1.0-alpha.4-*.dmg
+            neisora-2.1.0-alpha.5-*.tar.gz
+            neisora-2.1.0-alpha.5-*.exe
+            neisora-2.1.0-alpha.5-*.zip
+            neisora-2.1.0-alpha.5-*.AppImage
+            neisora-2.1.0-alpha.5-*.dmg
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
