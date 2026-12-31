@@ -145,6 +145,14 @@ codes; never turn raw provider/iroh formatting into an exported text log. Valida
 imported previous-run records against the same schemas. Preserve bounded rotation
 and the explicit clear action.
 
+Direct connections are the default, including migrated profiles. Keep relay
+permission separate from the saved list of addresses. Without permission, remove
+the relay transport and discard relay addresses from invitations before dialing.
+With permission, guests try direct connectivity first and enable relay fallback
+only after failure. An unavailable optional relay must not prevent a host from
+opening a direct room. Test both a malicious relay address in an invitation and
+the no-contact property of a successful direct connection.
+
 Transport frame reads are not cancel safe: preserve the pending read across
 heartbeats and state notifications. Closing a room must stop its endpoint and
 workers without interrupting the host's ordinary playback.

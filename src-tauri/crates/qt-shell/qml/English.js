@@ -1,5 +1,13 @@
 .pragma library
 var messages = {
+    "Разрешить ретрансляторы":"Allow relays",
+    "Сначала прямое соединение. Если не получится — через посредника. В альфе используются публичные тестовые серверы Number 0.":"Try a direct connection first, then a relay if needed. This alpha uses Number 0 public test servers.",
+    "Только прямое соединение, без серверов-посредников. В некоторых сетях NAT может помешать подключению.":"Direct connections only, without intermediary servers. NAT may prevent connections on some networks.",
+    "Свои ретрансляторы, по одному HTTPS-адресу в строке. Пустое поле — публичные тестовые серверы Number 0.":"Custom relays, one HTTPS address per line. Leave empty to use Number 0 public test servers.",
+    "Отправь приглашение друзьям. Прямое соединение в приоритете, ретранслятор разрешён как запасной вариант.":"Share the invitation with friends. Direct connections take priority; relays are allowed as a fallback.",
+    "Комната открыта для прямого подключения. Ретрансляторы выключены.":"Room ready for direct connections. Relays are disabled.",
+    "Если прямое подключение недоступно, можно разрешить ретрансляторы на обоих устройствах, пересоздать комнату и отправить новое приглашение.":"If direct connection fails, you can allow relays on both devices, recreate the room and share a new invitation.",
+
     "Открываем сетевое соединение…":"Opening the network endpoint…",
     "Связываемся с ретранслятором…":"Connecting to a relay…",
     "Проверяем приглашение…":"Checking the invitation…",

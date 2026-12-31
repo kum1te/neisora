@@ -78,6 +78,7 @@ type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Default)]
 pub struct Network {
     pub trace: Trace,
+    pub allow_relays: bool,
     pub relays: Vec<String>,
     #[cfg(any(test, feature = "test-utils"))]
     pub loopback: bool,
@@ -126,7 +127,9 @@ impl Network {
                 .await
                 .map_err(|_| Error::Network);
         }
-        let mode = if self.relays.is_empty() {
+        let mode = if !self.allow_relays {
+            RelayMode::Disabled
+        } else if self.relays.is_empty() {
             RelayMode::Default
         } else {
             if self.relays.len() > 4 {
@@ -175,6 +178,13 @@ fn relay_valid(u: &url::Url) -> bool {
         && u.fragment().is_none()
         && u.path() == "/"
         && u.as_str().len() <= 512
+}
+fn direct_address(address: EndpointAddr) -> EndpointAddr {
+    let mut direct = EndpointAddr::new(address.id);
+    for ip in address.ip_addrs() {
+        direct = direct.with_ip_addr(*ip);
+    }
+    direct
 }
 fn bounded_address(address: EndpointAddr) -> EndpointAddr {
     let mut out = EndpointAddr::new(address.id);
@@ -404,7 +414,7 @@ impl Drop for Presence {
     }
 }
 pub struct Host {
-    _relay_monitor: RelayMonitor,
+    _relay_monitor: Option<RelayMonitor>,
     endpoint: Endpoint,
     data: Arc<HostData>,
     invitation: Invitation,
@@ -416,24 +426,19 @@ impl Host {
             return Err(Error::Protocol);
         }
         let endpoint = network.bind().await?;
-        let relay_monitor = relay_monitor(endpoint.clone(), network.trace.clone());
-        // A missing public relay does not disable direct/local connections.
-        #[cfg(any(test, feature = "test-utils"))]
-        let wait = !network.loopback;
-        #[cfg(not(any(test, feature = "test-utils")))]
-        let wait = true;
-        if wait {
-            network.trace.event(Stage::RelayReady, Outcome::Started);
-            if timeout(Duration::from_secs(20), endpoint.online())
-                .await
-                .is_err()
-            {
-                network.trace.fail(Stage::RelayReady, Fault::NoRelay);
-                endpoint.close().await;
-                return Err(Error::Relay);
+        let relay_monitor = network
+            .allow_relays
+            .then(|| relay_monitor(endpoint.clone(), network.trace.clone()));
+        // Direct rooms must not depend on relay availability. Wait only for local
+        // interface discovery; optional relays continue connecting in the background.
+        let mut addresses = endpoint.watch_addr();
+        let _ = timeout(Duration::from_secs(3), async {
+            while addresses.get().ip_addrs().next().is_none() {
+                addresses.updated().await.ok()?;
             }
-            network.trace.event(Stage::RelayReady, Outcome::Ready);
-        }
+            Some(())
+        })
+        .await;
         let mut token = [0; 32];
         getrandom::fill(&mut token).map_err(|_| Error::Network)?;
         let invitation = Invitation {
@@ -728,8 +733,7 @@ impl Default for GuestState {
     }
 }
 pub struct Guest {
-    _relay_monitor: RelayMonitor,
-    endpoint: Endpoint,
+    endpoint: Arc<Mutex<Endpoint>>,
     pub state: watch::Receiver<GuestState>,
     retry: watch::Sender<u64>,
     task: JoinHandle<()>,
@@ -739,14 +743,23 @@ impl Guest {
         if name.trim().is_empty() || !text_valid(&name, 32) {
             return Err(Error::Protocol);
         }
-        let endpoint = network.bind().await?;
-        let relay_monitor = relay_monitor(endpoint.clone(), network.trace.clone());
+        // Even when fallback is permitted, start without any relay transport.
+        let direct_network = Network {
+            allow_relays: false,
+            ..network.clone()
+        };
+        let endpoint = direct_network.bind().await?;
         let trace = network.trace.clone();
         let (sender, state) = watch::channel(GuestState::default());
-        let ep = endpoint.clone();
+        let mut ep = endpoint.clone();
+        let endpoint = Arc::new(Mutex::new(endpoint));
+        let endpoint_slot = endpoint.clone();
+        let network = network.clone();
         let (retry, mut retries) = watch::channel(0u64);
         let task = tokio::spawn(async move {
             let mut attempt = 0;
+            let mut relay_enabled = false;
+            let mut _relay_monitor_guard = None;
             let mut deadline = Instant::now() + Duration::from_secs(35);
             loop {
                 let started = Instant::now();
@@ -763,8 +776,18 @@ impl Guest {
                         ..Default::default()
                     },
                 );
+                let mut candidate = invitation.clone();
+                if !relay_enabled {
+                    candidate.address = direct_address(candidate.address);
+                }
+                let direct_deadline = if !relay_enabled && network.allow_relays {
+                    deadline.min(Instant::now() + Duration::from_secs(6))
+                } else {
+                    deadline
+                };
                 let result =
-                    guest_connection(&ep, &invitation, &name, &sender, &trace, deadline).await;
+                    guest_connection(&ep, &candidate, &name, &sender, &trace, direct_deadline)
+                        .await;
                 if sender.borrow().connected {
                     deadline = Instant::now() + Duration::from_secs(35);
                 }
@@ -780,6 +803,26 @@ impl Guest {
                         | Error::Full
                         | Error::Protocol
                 );
+                if !terminal
+                    && !relay_enabled
+                    && network.allow_relays
+                    && invitation.address.relay_urls().next().is_some()
+                {
+                    trace.event(Stage::RelayReady, Outcome::Started);
+                    sender.send_modify(|s| {
+                        s.phase = Stage::RelayReady;
+                        s.connected = false;
+                        s.reconnecting = true;
+                    });
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if let Ok(Ok(fallback)) = timeout(remaining, network.bind()).await {
+                        *endpoint_slot.lock().unwrap() = fallback.clone();
+                        ep.close().await;
+                        ep = fallback;
+                        _relay_monitor_guard = Some(relay_monitor(ep.clone(), trace.clone()));
+                        relay_enabled = true;
+                    }
+                }
                 attempt += 1;
                 let mut detail = trace.recent_failure().unwrap_or_default();
                 if error == Error::Ended {
@@ -842,7 +885,6 @@ impl Guest {
             }
         });
         Ok(Self {
-            _relay_monitor: relay_monitor,
             endpoint,
             state,
             retry,
@@ -854,7 +896,8 @@ impl Guest {
     }
     pub async fn close(&self) {
         self.task.abort();
-        self.endpoint.close().await;
+        let endpoint = self.endpoint.lock().unwrap().clone();
+        endpoint.close().await;
     }
 }
 impl Drop for Guest {
@@ -871,6 +914,10 @@ async fn guest_connection(
     trace: &Trace,
     deadline: Instant,
 ) -> Result<()> {
+    if invite.address.addrs.is_empty() {
+        trace.fail(Stage::Connect, Fault::NoAddress);
+        return Err(Error::Network);
+    }
     let remaining = deadline.saturating_duration_since(Instant::now());
     let conn = timeout(
         remaining.min(Duration::from_secs(15)),
@@ -1018,6 +1065,111 @@ fn rejected(reason: Rejection) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn unavailable_optional_relay_cannot_block_a_direct_room() {
+        let unreachable = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let network = Network {
+            allow_relays: true,
+            relays: vec![format!("https://{}/", unreachable.local_addr().unwrap())],
+            ..Default::default()
+        };
+        let host = timeout(
+            Duration::from_secs(5),
+            Host::create(&network, "Host".into(), sample()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let invitation = Invitation::parse(&host.invitation().unwrap()).unwrap();
+        assert!(invitation.address.ip_addrs().next().is_some());
+        host.close().await;
+    }
+    #[tokio::test]
+    async fn default_room_is_direct_and_never_uses_invitation_relays() {
+        let host_network = Network::default();
+        let host = timeout(
+            Duration::from_secs(5),
+            Host::create(&host_network, "Host".into(), sample()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut invite = Invitation::parse(&host.invitation().unwrap()).unwrap();
+        assert_eq!(invite.address.relay_urls().count(), 0);
+        assert!(invite.address.ip_addrs().next().is_some());
+        let trap = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = format!("https://{}/", trap.local_addr().unwrap());
+        invite.address = invite.address.with_relay_url(relay.parse().unwrap());
+        for allowed in [false, true] {
+            let network = Network {
+                allow_relays: allowed,
+                relays: vec![relay.clone()],
+                ..Default::default()
+            };
+            let guest = Guest::join(&network, invite.clone(), "Guest".into())
+                .await
+                .unwrap();
+            let mut state = guest.state.clone();
+            wait(&mut state, |s| s.connected && s.sample.is_some()).await;
+            assert!(state.borrow().direct);
+            assert!(
+                timeout(Duration::from_millis(250), trap.accept())
+                    .await
+                    .is_err(),
+                "direct connection must not contact a relay, even when permitted"
+            );
+            assert!(!network
+                .trace
+                .snapshot()
+                .iter()
+                .any(|e| matches!(e.stage, Stage::Relay | Stage::RelayReady)));
+            guest.close().await;
+        }
+        host.close().await;
+    }
+    #[tokio::test]
+    async fn relay_only_invitation_requires_explicit_permission_before_any_contact() {
+        let network = network();
+        let host = Host::create(&network, "Host".into(), sample())
+            .await
+            .unwrap();
+        let trap = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = format!("https://{}/", trap.local_addr().unwrap());
+        let mut invite = Invitation::parse(&host.invitation().unwrap()).unwrap();
+        invite.address =
+            EndpointAddr::new(invite.address.id).with_relay_url(relay.parse().unwrap());
+        let guest = Guest::join(&Network::default(), invite.clone(), "Guest".into())
+            .await
+            .unwrap();
+        let mut state = guest.state.clone();
+        wait(&mut state, |s| s.error.is_some()).await;
+        assert!(timeout(Duration::from_millis(250), trap.accept())
+            .await
+            .is_err());
+        guest.close().await;
+        let network = Network {
+            allow_relays: true,
+            relays: vec![relay],
+            ..Default::default()
+        };
+        let guest = Guest::join(&network, invite, "Guest".into()).await.unwrap();
+        let _contact = timeout(Duration::from_secs(5), trap.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let events = network.trace.snapshot();
+        let direct_failed = events
+            .iter()
+            .position(|e| e.stage == Stage::Connect && e.detail.fault == Some(Fault::NoAddress))
+            .unwrap();
+        let fallback = events
+            .iter()
+            .position(|e| e.stage == Stage::RelayReady)
+            .unwrap();
+        assert!(direct_failed < fallback);
+        guest.close().await;
+        host.close().await;
+    }
     fn network() -> Network {
         Network {
             relays: vec![],
@@ -1204,12 +1356,16 @@ mod tests {
         let _diagnostic = DumpOnFailure(trace.clone());
         let network = Network {
             trace,
+            allow_relays: true,
             relays: vec![],
             loopback: false,
             relay_only: true,
             ..Default::default()
         };
         let host = Host::create(&network, "Fixture host".into(), sample())
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(20), host.endpoint.online())
             .await
             .unwrap();
         assert!(host.has_relay(), "public relay unavailable");

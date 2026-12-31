@@ -12,10 +12,12 @@ use std::time::{Duration, Instant};
 struct Preferences {
     name: String,
     relays: String,
+    allow_relays: bool,
 }
 impl Preferences {
     fn network(&self) -> Network {
         Network {
+            allow_relays: self.allow_relays,
             relays: self
                 .relays
                 .lines()
@@ -43,7 +45,7 @@ impl Preferences {
             .unwrap_or_default()
     }
     fn idle(&self) -> Value {
-        json!({"role":"idle","members":[],"error":"","busy":false,"invite":"","name":self.name,"relays":self.relays})
+        json!({"role":"idle","members":[],"error":"","busy":false,"invite":"","name":self.name,"relays":self.relays,"allowRelays":self.allow_relays})
     }
 }
 enum Active {
@@ -115,12 +117,14 @@ impl Multi {
             .rev()
             .find(|e| e.outcome == neisora_multilistening::trace::Outcome::Failed)
             .cloned();
+        let preferences = self.preferences.lock().unwrap();
         json!({"events":events,"lastFailure":last_failure,"role":role,"connected":status["connected"].as_bool().unwrap_or(false),
             "reconnecting":status["reconnecting"].as_bool().unwrap_or(false),
             "members":status["members"].as_array().map_or(0,|m|m.len().min(8)),
             "route":route,"latencyMs":status["latency"].as_u64().unwrap_or(0).min(30000),
             "suspended":self.suspended.load(Ordering::Acquire),
-            "customRelays":!self.preferences.lock().unwrap().relays.trim().is_empty()})
+            "relaysAllowed":preferences.allow_relays,
+            "customRelays":!preferences.relays.trim().is_empty()})
     }
     pub fn publish(&self) {
         state(json!({"multi":self.status.lock().unwrap().clone()}));
@@ -316,6 +320,7 @@ impl Backend {
         let preferences = Preferences {
             name: name.clone(),
             relays: args["relays"].as_str().unwrap_or(&saved.relays).to_owned(),
+            allow_relays: args["allowRelays"].as_bool().unwrap_or(saved.allow_relays),
         };
         if !preferences.valid() {
             trace.fail(Stage::Settings, Fault::InvalidSettings);
@@ -344,7 +349,7 @@ impl Backend {
             network
         };
         *self.multi.preferences.lock().unwrap() = preferences;
-        self.multi.patch(json!({"busy":true,"error":"","role":if action=="multi-host" {"creating"} else {"connecting"}}));
+        self.multi.patch(json!({"busy":true,"error":"","allowRelays":network.allow_relays,"role":if action=="multi-host" {"creating"} else {"connecting"}}));
         if action == "multi-host" {
             let player = self.player.snapshot().await;
             let initial = host_sample(&self.owner.shared_snapshot(), &player);
@@ -372,10 +377,10 @@ impl Backend {
                 return Ok(());
             }
             let invite = host.invitation().map_err(|e| e.message())?;
-            let local_only = !host.has_relay();
             self.multi.role.store(1, Ordering::Release);
             *self.multi.active.lock().unwrap() = Some(Active::Host(host.clone()));
-            self.multi.patch(json!({"role":"host","busy":false,"invite":invite,"members":[],"error":"","localOnly":local_only}));
+            self.multi
+                .patch(json!({"role":"host","busy":false,"invite":invite,"members":[],"error":""}));
             self.multi.queue(&self.owner.shared_snapshot());
             let mut members = host.members();
             let weak = Arc::downgrade(&self);
@@ -667,9 +672,17 @@ mod tests {
     }
     #[test]
     fn connection_settings_reject_credentials_paths_and_unbounded_lists() {
+        let legacy: Preferences =
+            serde_json::from_str(r#"{"name":"Name","relays":"https://relay.example/"}"#).unwrap();
+        assert!(
+            !legacy.allow_relays,
+            "old profiles must opt in explicitly too"
+        );
+        assert!(!legacy.network().allow_relays);
         let valid = Preferences {
             name: "Name".into(),
             relays: "https://relay.example/\nhttps://second.example/".into(),
+            ..Default::default()
         };
         assert!(valid.valid());
         for relays in [
@@ -680,18 +693,21 @@ mod tests {
         ] {
             assert!(!Preferences {
                 name: "Name".into(),
-                relays: relays.into()
+                relays: relays.into(),
+                ..Default::default()
             }
             .valid());
         }
         assert!(!Preferences {
             name: "A".repeat(33),
-            relays: String::new()
+            relays: String::new(),
+            ..Default::default()
         }
         .valid());
         assert!(!Preferences {
             name: "Name".into(),
-            relays: "https://relay.example/\n".repeat(5)
+            relays: "https://relay.example/\n".repeat(5),
+            ..Default::default()
         }
         .valid());
     }

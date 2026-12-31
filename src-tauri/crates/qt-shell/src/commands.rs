@@ -8,12 +8,16 @@ enum Command {
     Initialize,
     MultiHost {
         name: String,
+        #[serde(default, rename = "allowRelays")]
+        allow_relays: bool,
         #[serde(default)]
         relays: String,
     },
     MultiJoin {
         name: String,
         invitation: String,
+        #[serde(default, rename = "allowRelays")]
+        allow_relays: bool,
         #[serde(default)]
         relays: String,
     },
@@ -318,13 +322,14 @@ pub(super) fn parse(raw: &[u8]) -> Option<(String, Value, Option<u64>)> {
     }
     let bounded = |s: &str, max| s.len() <= max && !s.chars().any(|c| c == '\0');
     let valid = match command {
-        Command::MultiHost { name, relays } => {
+        Command::MultiHost { name, relays, .. } => {
             neisora_multilistening::protocol::text_valid(&name, 32) && bounded(&relays, 2048)
         }
         Command::MultiJoin {
             name,
             invitation,
             relays,
+            ..
         } => {
             neisora_multilistening::protocol::text_valid(&name, 32)
                 && bounded(&relays, 2048)
@@ -620,6 +625,8 @@ mod multi_tests {
     #[test]
     fn room_commands_are_explicit_and_bounded() {
         assert!(parse(br#"{"action":"multi-host","name":"Host"}"#).is_some());
+        assert!(parse(br#"{"action":"multi-host","name":"Host","allowRelays":true}"#).is_some());
+        assert!(parse(br#"{"action":"multi-host","name":"Host","allowRelays":"true"}"#).is_none());
         assert!(
             parse(br#"{"action":"multi-host","name":"Host","url":"https://unexpected/"}"#)
                 .is_none()

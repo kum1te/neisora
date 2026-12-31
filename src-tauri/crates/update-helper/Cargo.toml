@@ -1,6 +1,6 @@
 [package]
 name = "neisora-update"
-version = "2.1.0-alpha.5"
+version = "2.1.0-alpha.6"
 edition = "2021"
 license = "GPL-3.0-only"
 publish = false

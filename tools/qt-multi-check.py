@@ -30,8 +30,8 @@ fixture=r"""
                 break
             case 2:soundShot("multi-create");break
 
-            case 3:soundNamed(d.contentItem,"multiJoinTab").click();break
-            case 4:soundCheck(!soundNamed(d.contentItem,"multiStart").enabled,"invitation required");soundNamed(d.contentItem,"multiInvitation").text="neisora://listen/fixture";soundNamed(d.contentItem,"multiAdvanced").click();break
+            case 3:soundCheck(!soundNamed(d.contentItem,"multiAllowRelays").checked,"relays disabled by default");soundNamed(d.contentItem,"multiJoinTab").click();break
+            case 4:soundCheck(!soundNamed(d.contentItem,"multiStart").enabled,"invitation required");soundNamed(d.contentItem,"multiInvitation").text="neisora://listen/fixture";soundNamed(d.contentItem,"multiAllowRelays").click();soundCheck(soundNamed(d.contentItem,"multiAdvanced").visible,"relay options require permission");soundNamed(d.contentItem,"multiAdvanced").click();break
             case 5:soundShot("multi-join");break
             case 6:window.multiFixture={role:"host",busy:false,error:"",members:[{id:"1",name:"Кумите"},{id:"2",name:"Друг"}]};break
             case 7:soundShot("multi-host");soundCheck(soundNamed(d.contentItem,"multiCopy").visible,"copy invitation visible");break

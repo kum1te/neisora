@@ -103,17 +103,36 @@ UiDialog {
                     text:Theme.t("Ведущий выбирает треки и управляет воспроизведением. Музыка загружается отдельно у каждого слушателя.")
                     color:Theme.muted;font.pixelSize:12;cssLineHeight:1.55;wrapMode:Text.WordWrap;elide:Text.ElideNone
                 }
+                RowLayout {
+                    Layout.fillWidth:true;spacing:16
+                    ColumnLayout {
+                        Layout.fillWidth:true;spacing:6
+                        T {Layout.fillWidth:true;text:Theme.t("Разрешить ретрансляторы");font.pixelSize:13;wrapMode:Text.WordWrap;elide:Text.ElideNone}
+                        T {
+                            Layout.fillWidth:true
+                            text:relayPermission.checked ? Theme.t("Сначала прямое соединение. Если не получится — через посредника. В альфе используются публичные тестовые серверы Number 0.") : Theme.t("Только прямое соединение, без серверов-посредников. В некоторых сетях NAT может помешать подключению.")
+                            color:Theme.muted;font.pixelSize:12;wrapMode:Text.WordWrap;elide:Text.ElideNone
+                        }
+                    }
+                    UiSwitch {
+                        id:relayPermission;objectName:"multiAllowRelays"
+                        checked:!!backend.state.multi?.allowRelays
+                        text:Theme.t("Разрешить ретрансляторы")
+                        enabled:!dialog.model.busy
+                    }
+                }
                 UiButton {
                     objectName:"multiAdvanced"
+                    visible:relayPermission.checked
                     text:Theme.t("Настройки соединения")
                     flat:true
                     enabled:!dialog.model.busy
                     onClicked:dialog.advanced=!dialog.advanced
                 }
                 ColumnLayout {
-                    visible:dialog.advanced
+                    visible:dialog.advanced && relayPermission.checked
                     Layout.fillWidth:true;spacing:8
-                    T {Layout.fillWidth:true;text:Theme.t("Свои ретрансляторы, по одному HTTPS-адресу в строке. Оставь пустым для автоматического подключения.");color:Theme.muted;font.pixelSize:12;wrapMode:Text.WordWrap;elide:Text.ElideNone}
+                    T {Layout.fillWidth:true;text:Theme.t("Свои ретрансляторы, по одному HTTPS-адресу в строке. Пустое поле — публичные тестовые серверы Number 0.");color:Theme.muted;font.pixelSize:12;wrapMode:Text.WordWrap;elide:Text.ElideNone}
                     ScrollView {
                         Layout.fillWidth:true;Layout.preferredHeight:78;clip:true
                         TextArea {
@@ -152,7 +171,7 @@ UiDialog {
                 }
                 T {
                     Layout.fillWidth:true
-                    text:dialog.model.localOnly ? Theme.t("Ретрансляторы недоступны. Сейчас приглашение работает только при прямом соединении.") : Theme.t("Отправь приглашение друзьям. Комната работает, пока ты здесь.")
+                    text:dialog.model.allowRelays ? Theme.t("Отправь приглашение друзьям. Прямое соединение в приоритете, ретранслятор разрешён как запасной вариант.") : Theme.t("Комната открыта для прямого подключения. Ретрансляторы выключены.")
                     font.pixelSize:12;color:Theme.muted;wrapMode:Text.WordWrap;elide:Text.ElideNone;cssLineHeight:1.55
                 }
             }
@@ -221,6 +240,12 @@ UiDialog {
                 background:Rectangle {radius:9;color:Qt.alpha("#ffaaaa",.06)}
                 contentItem:T {text:Theme.t(dialog.model.error || "");font.pixelSize:12;color:"#ffb4b4";cssLineHeight:1.5;wrapMode:Text.WordWrap;elide:Text.ElideNone}
             }
+            T {
+                visible:!!dialog.model.error && !relayPermission.checked
+                Layout.fillWidth:true
+                text:Theme.t("Если прямое подключение недоступно, можно разрешить ретрансляторы на обоих устройствах, пересоздать комнату и отправить новое приглашение.")
+                font.pixelSize:12;color:Theme.muted;wrapMode:Text.WordWrap;elide:Text.ElideNone
+            }
             Rectangle {Layout.fillWidth:true;implicitHeight:1;color:Theme.line}
             Flow {
                 Layout.fillWidth:true;spacing:10
@@ -232,7 +257,7 @@ UiDialog {
                     primary:true
                     enabled:!dialog.model.busy && !!nameField.text.trim() && (!dialog.joining || !!invite.text.trim())
                     onClicked:{
-                        const args={name:nameField.text.trim(),relays:relays.text}
+                        const args={name:nameField.text.trim(),relays:relays.text,allowRelays:relayPermission.checked}
                         if(dialog.joining)args.invitation=invite.text.trim()
                         backend.command(dialog.joining ? "multi-join" : "multi-host",args)
                     }
