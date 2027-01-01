@@ -44,6 +44,18 @@ ApplicationWindow {
         if(visibility===Window.Maximized)showNormal()
         else showMaximized()
     }
+    function startWindowMove(globalPosition){
+        // Qt maximizes frameless Windows windows by changing their geometry.
+        // A system move alone can leave visibility stuck at Maximized (#4).
+        if(Qt.platform.os==="windows" && visibility===Window.Maximized){
+            const horizontalAnchor=Math.max(0,Math.min(1,(globalPosition.x-x)/width))
+            const verticalAnchor=Math.max(0,globalPosition.y-y)
+            showNormal()
+            x=Math.round(globalPosition.x-width*horizontalAnchor)
+            y=Math.round(globalPosition.y-verticalAnchor)
+        }
+        startSystemMove()
+    }
     onWidthChanged:dismissContextMenus()
     onHeightChanged:dismissContextMenus()
     property bool expanded: false
@@ -352,9 +364,10 @@ ApplicationWindow {
                 onAccepted:if(text.trim()){if(window.queueOverlay)window.queueOpen=false;backend.command("search",{query:text.trim()})}
             }
             Item {
+                id:windowDragArea
                 Layout.fillWidth:true;Layout.fillHeight:true
                 Layout.preferredWidth:window.mobile ? 30 : 0;Layout.minimumWidth:window.mobile ? 10 : 8;Layout.maximumWidth:window.mobile ? 30 : Infinity
-                DragHandler {target:null;onActiveChanged:if(active)window.startSystemMove()}
+                DragHandler {target:null;onActiveChanged:if(active)window.startWindowMove(windowDragArea.mapToGlobal(centroid.position.x,centroid.position.y))}
                 TapHandler {onDoubleTapped:window.toggleMaximized()}
             }
             IconButton {implicitWidth:window.compact ? 29 : 32;glyph:"refresh";iconSize:16;text:Theme.t("Обновить");onClicked:backend.command(window.settingsOpen ? "settings" : "refresh")}
