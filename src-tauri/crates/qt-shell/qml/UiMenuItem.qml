@@ -17,5 +17,6 @@ MenuItem {
         T {Layout.fillWidth:true;Layout.minimumWidth:0;text:item.text;color:item.textColor;font:item.font;verticalAlignment:Text.AlignVCenter}
     }
     icon.color:textColor;icon.width:16;icon.height:16
-    background:Rectangle {radius:7;color:item.highlighted ? Qt.alpha(Theme.text,.03) : "transparent"}
+    background:Rectangle {Behavior on color {enabled:Theme.motion;ColorAnimation {duration:Theme.feedbackDuration;onDurationChanged:if(duration===0 && running)complete()}}
+radius:7;color:item.highlighted ? Qt.alpha(Theme.text,.03) : "transparent"}
 }

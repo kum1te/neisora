@@ -53,6 +53,8 @@ impl Backend {
         self.playback_changed.notify_waiters();
         self.local_active.store(false, Ordering::Release);
         self.catalog.lock().unwrap().clear();
+        self.ban_request.fetch_add(1, Ordering::AcqRel);
+        *self.ban_search.lock().unwrap() = bans::Search::default();
         self.feed_state.lock().unwrap().take();
         *self.navigation.lock().unwrap() = Default::default();
         self.owner.clear();
@@ -99,6 +101,7 @@ impl Backend {
                 "choicesContext":"0","choicesMode":"","choicesTitle":"","choicesLoading":false,
                 "choicesBusy":false,"choicesError":"","choicesAdded":[],"choicesMore":false,
                 "choicesSearched":false,"playlistBusy":false,"collectionBusy":false,"playlistError":"",
+                "banResults":[],"banSearchLoading":false,"banSearchDone":false,"banSearchError":"",
                 "collection":null,"hasMore":false,"moreLoading":false,"feedError":false,
                 "shareUrl":"","shareTitle":"","shareCopied":false,"shareBusy":false,"shareError":"",
                 "resolving":false,"playerStatus":""

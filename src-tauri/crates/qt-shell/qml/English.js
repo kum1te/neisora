@@ -1,5 +1,15 @@
 .pragma library
 var messages = {
+    "Найди трек или артиста выше либо добавь через меню трека.":"Search for a track or artist above, or block them from a track menu.",
+    "Поиск не загрузился. Повтори запрос.":"Search could not load. Try again.",
+    "Артист · все треки":"Artist · all tracks",
+    "Добавить в банлист":"Block",
+    "В банлисте":"Blocked",
+    "Найти трек…":"Find a track…",
+    "Найти артиста…":"Find an artist…",
+    "Найти":"Search",
+    "Артисты":"Artists",
+    "Все":"All",
     "Разрешить ретрансляторы":"Allow relays",
     "Сначала прямое соединение. Если не получится — через посредника. В альфе используются публичные тестовые серверы Number 0.":"Try a direct connection first, then a relay if needed. This alpha uses Number 0 public test servers.",
     "Только прямое соединение, без серверов-посредников. В некоторых сетях NAT может помешать подключению.":"Direct connections only, without intermediary servers. NAT may prevent connections on some networks.",

@@ -26,7 +26,7 @@ args.helper=args.helper.resolve(strict=True)
 args.key=args.key.resolve(strict=True)
 if args.player:args.player=args.player.resolve(strict=True)
 assert os.name=="posix"
-version="2.1.0-alpha.7"
+version="2.1.0-alpha.8"
 prefix="neisora-"+version
 filename=prefix+"-linux-x64-portable.tar.gz"
 

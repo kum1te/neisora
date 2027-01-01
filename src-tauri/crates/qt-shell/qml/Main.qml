@@ -40,6 +40,18 @@ ApplicationWindow {
     property bool queueOpen: false
     property var contextMenu:null
     function dismissContextMenus(){if(contextMenu)contextMenu.close()}
+    // Adapted from themm-s' PR #6 (issue #4). Explicitly leave Maximized
+    // before native Windows dragging so the caption button tracks actual state.
+    function startWindowMove(globalPosition){
+        if(Qt.platform.os==="windows" && visibility===Window.Maximized){
+            const anchor=Math.max(0,Math.min(1,(globalPosition.x-x)/Math.max(1,width)))
+            const top=Math.max(0,Math.min(48,globalPosition.y-y))
+            showNormal()
+            x=Math.round(globalPosition.x-width*anchor)
+            y=Math.round(globalPosition.y-top)
+        }
+        startSystemMove()
+    }
     function toggleMaximized(){
         if(visibility===Window.Maximized)showNormal()
         else showMaximized()
@@ -77,12 +89,26 @@ ApplicationWindow {
         easing.type:Easing.BezierSpline
         easing.bezierCurve:[.2,.65,.3,1,1,1]
     }
+    Connections {
+        target:Theme
+        function onMotionChanged(){
+            if(!Theme.motion){
+                queueBehavior.enabled=false;queueReveal.stop()
+                queuePanel.reveal=Qt.binding(()=>window.queueOpen ? 1 : 0)
+                queueBehavior.enabled=Qt.binding(()=>Theme.motion)
+                expandedBehavior.enabled=false;expandedReveal.stop()
+                expandedView.reveal=Qt.binding(()=>window.expanded ? 1 : 0)
+                expandedBehavior.enabled=Qt.binding(()=>Theme.motion)
+                pageEnter.stop();window.pageProgress=1
+            }
+        }
+    }
     property bool small: width <= 1000
     property bool mobile:width<=760
     property bool compact:width<=540
     property bool frosted:false
     property int shellInset:frosted ? (mobile ? 8 : 14) : 0
-    readonly property bool reserveQueue:queueOpen && width-sidebarWidth-queueWidth>=440
+    readonly property bool reserveQueue:(queueOpen || queuePanel.reveal>0) && width-sidebarWidth-queueWidth>=440
     readonly property bool queueOverlay:queueOpen && !reserveQueue
     property var vm: backend.state
     property var current: vm.current || ({})
@@ -140,6 +166,14 @@ ApplicationWindow {
     function showSleepTimer(){sleepDialog.open()}
     function addMusicFolder(){folderDialog.open()}
     function createPlaylistForChoice() {contentsDialog.item.retainForCreation=true;contentsDialog.close();playlistDialog.ensure().show("create","choice")}
+    function openDetails(item,artist,album){
+        if(!item?.key && item!==current)return
+        closeExpanded()
+        let args={key:item===current ? "current" : item.key,generation:String(vm.playbackGeneration || "0"),album:!!album}
+        if(artist!==undefined)args.artist=artist
+        backend.command("details",args)
+    }
+    Binding {target:Theme;property:"windowExposed";value:window.visible && window.visibility!==Window.Minimized}
     function perform(item) { backend.command(item.opensPlayback ? "play" : "browse", {key: item.key}) }
     function addToPlaylist(key) {if(!vm.authenticated){closeExpanded();backend.command("settings");return}backend.command("playlist-pick",{key:key})}
     function toggleLike(){if(!vm.authenticated){backend.command("settings");return}backend.command("like",{liked:!current.liked,id:current.id,generation:vm.playbackGeneration})}
@@ -162,7 +196,7 @@ ApplicationWindow {
             // Animate navigation once. A network response must not fade the page again.
             if (window.canAnimate && changed)
                 pageEnter.restart()
-            window.heading = (next.page==="collection" ? next.title : Theme.t(next.title)) || Theme.t("Для тебя")
+            window.heading = ((next.page==="collection" || next.page==="track") ? next.title : Theme.t(next.title)) || Theme.t("Для тебя")
             window.loading = next.loading || false
             window.status = Theme.t(next.status) || ""
             if (next.volume > 0) window.lastAudibleVolume = next.volume
@@ -368,7 +402,7 @@ ApplicationWindow {
             Item {
                 Layout.fillWidth:true;Layout.fillHeight:true
                 Layout.preferredWidth:window.mobile ? 30 : 0;Layout.minimumWidth:window.mobile ? 10 : 8;Layout.maximumWidth:window.mobile ? 30 : Infinity
-                DragHandler {target:null;onActiveChanged:if(active)window.startSystemMove()}
+                DragHandler {target:null;onActiveChanged:if(active)window.startWindowMove(parent.mapToGlobal(centroid.position.x,centroid.position.y))}
                 TapHandler {onDoubleTapped:window.toggleMaximized()}
             }
             IconButton {implicitWidth:window.compact ? 29 : 32;glyph:"refresh";iconSize:16;text:Theme.t("Обновить");onClicked:backend.command(window.settingsOpen ? "settings" : "refresh")}
@@ -447,12 +481,17 @@ ApplicationWindow {
         id: queuePanel
         anchors.right: parent.right; anchors.top: topbar.bottom; anchors.bottom: player.top
         anchors.rightMargin:window.shellInset;anchors.topMargin:window.frosted ? (window.mobile ? 8 : 12) : 0;anchors.bottomMargin:window.frosted ? (window.mobile ? 8 : 12) : 0
-        z:2;width: window.queueWidth;visible:window.queueOpen;color:!window.frosted ? Theme.surface : window.reserveQueue ? Theme.panel : Qt.rgba(Theme.surface.r,Theme.surface.g,Theme.surface.b,.96);radius:window.frosted ? 20 : 0;border.width:window.frosted ? 1 : 0;border.color:Theme.glassEdge
+        property real reveal:window.queueOpen ? 1 : 0
+        Behavior on reveal {id:queueBehavior;enabled:Theme.motion;NumberAnimation {id:queueReveal;duration:Theme.enterDuration;onDurationChanged:if(duration===0 && running)complete();easing.type:Easing.OutCubic}}
+        opacity:reveal
+        transform:Translate {x:Theme.motion ? (1-queuePanel.reveal)*22 : 0}
+        enabled:window.queueOpen
+        z:2;width: window.queueWidth;visible:window.queueOpen || reveal>0;color:!window.frosted ? Theme.surface : window.reserveQueue ? Theme.panel : Qt.rgba(Theme.surface.r,Theme.surface.g,Theme.surface.b,.96);radius:window.frosted ? 20 : 0;border.width:window.frosted ? 1 : 0;border.color:Theme.glassEdge
         Rectangle {visible:!window.frosted; width: 1; height: parent.height; color: Theme.line }
         Loader {
             id:queueHost
             anchors.fill:parent
-            active:window.queueOpen
+            active:queuePanel.visible
             sourceComponent:QueuePanel {app:window}
             onLoaded:Qt.callLater(function(){if(item)item.revealSelection()})
         }
@@ -491,9 +530,9 @@ ApplicationWindow {
                     contentItem:T {text:titleButton.text;font.pixelSize:window.compact ? 12 : 13;font.weight:Theme.cssWeight(550)}
                     Rectangle {anchors.fill:parent;anchors.margins:-6;color:"transparent";border.width:2;border.color:Theme.accent;visible:titleButton.visualFocus}
                     HoverHandler {cursorShape:Qt.PointingHandCursor}
-                    onClicked:window.current.title ? window.openExpanded(titleButton) : window.focusSearch()
+                    onClicked:window.current.title ? window.openDetails(window.current) : window.focusSearch()
                 }
-                T {Layout.fillWidth:true;Layout.minimumWidth:0;text:window.current.subtitle || Theme.t("Начни с подборки или поиска");font.pixelSize:window.compact ? 10 : 11;color:Theme.muted}
+                ArtistCredit {Layout.fillWidth:true;Layout.minimumWidth:0;app:window;entry:window.current;pixelSize:window.compact ? 10 : 11}
             }
             IconButton {objectName:"likeToggle";implicitWidth:window.compact ? 28 : 32;implicitHeight:32;Layout.leftMargin:window.compact ? 0 : 3;Layout.minimumWidth:implicitWidth;Layout.maximumWidth:implicitWidth;glyph:window.current.liked ? "heart-filled" : "heart";text:window.current.liked ? Theme.t("Убрать отметку нравится") : Theme.t("Мне нравится");selected:!!window.current.liked;selectedBackground:false;visible:!!window.current.title && window.current.source!=="local";enabled:!window.vm.likeBusy;onClicked:window.toggleLike()}
             IconButton {objectName:"shareCurrentButton";implicitWidth:window.width<=480 ? 28 : 32;implicitHeight:32;Layout.minimumWidth:implicitWidth;Layout.maximumWidth:implicitWidth;glyph:"share";text:Theme.t("Поделиться");visible:!!window.current.title && window.current.source!=="local";onClicked:backend.command("share",{key:"current",generation:window.vm.playbackGeneration})}
@@ -548,7 +587,11 @@ ApplicationWindow {
         }
         Timer { id:dismissNotice; interval:6500; onTriggered:backend.command("dismiss-notice") }
     }
-    ExpandedPlayer {id:expandedView;anchors.fill:parent;visible:window.expanded;app:window;z:3}
+    ExpandedPlayer {id:expandedView;anchors.fill:parent;property real reveal:window.expanded ? 1 : 0
+        Behavior on reveal {id:expandedBehavior;enabled:Theme.motion;NumberAnimation {id:expandedReveal;duration:Theme.enterDuration;onDurationChanged:if(duration===0 && running)complete();easing.type:Easing.OutCubic}}
+        visible:window.expanded || reveal>0;enabled:window.expanded;opacity:reveal
+        transform:Translate {y:Theme.motion ? (1-expandedView.reveal)*12 : 0}
+        app:window;z:3}
     }
     WindowResizeEdges {anchors.fill:parent;window:window;z:20;enabled:!window.modalOpen}
     function showMulti(){multiDialog.open()}

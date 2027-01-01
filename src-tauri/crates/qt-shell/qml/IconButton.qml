@@ -24,9 +24,11 @@ Button {
     display: AbstractButton.IconOnly
     padding: 0
     opacity:enabled || busy ? 1 : .35
+    Behavior on opacity {enabled:Theme.motion;NumberAnimation {duration:Theme.feedbackDuration;onDurationChanged:if(duration===0 && running)complete()}}
     hoverEnabled: true
     contentItem:IconLabel {icon:control.icon;display:control.display;alignment:Qt.AlignCenter}
     background: Rectangle {
+        Behavior on color {enabled:Theme.motion;ColorAnimation {duration:Theme.feedbackDuration;onDurationChanged:if(duration===0 && running)complete()}}
         radius:control.buttonRadius
         color: control.prominent ? (control.down ? Qt.darker(Theme.accent,1.1) : control.hovered && control.brightenOnHover ? Theme.mix(Theme.accent,Qt.rgba(1,1,1,1),.85) : Theme.accent) : control.selected && control.selectedBackground ? Qt.alpha(Theme.accent,.05) : control.hovered && control.hoverBackground ? Qt.alpha(Theme.text,.04) : "transparent"
         border.width:0

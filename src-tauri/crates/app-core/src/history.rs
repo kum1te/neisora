@@ -52,6 +52,16 @@ pub(crate) fn clean(mut item: Item) -> Result<Item, String> {
     }) {
         item.image.clear();
     }
+    item.artist_links
+        .retain(|c| c.valid() && !c.id.starts_with("MPRE"));
+    item.artist_links.truncate(16);
+    if item
+        .album_link
+        .as_ref()
+        .is_some_and(|c| !c.valid() || !c.id.starts_with("MPRE"))
+    {
+        item.album_link = None
+    }
     // Never persist radio/session context or arbitrary commands from the original queue.
     item.endpoint = if local {
         json!({"localId":item.id})

@@ -1130,6 +1130,8 @@ mod tests {
 
     fn item(id: &str, position: u64) -> Item {
         Item {
+            artist_links: Vec::new(),
+            album_link: None,
             source: None,
             album: None,
             available: None,

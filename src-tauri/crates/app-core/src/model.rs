@@ -2,7 +2,36 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Credit {
+    pub id: String,
+    pub name: String,
+}
+impl Credit {
+    pub fn valid(&self) -> bool {
+        !self.name.trim().is_empty()
+            && self.name.len() <= 512
+            && !self.name.chars().any(char::is_control)
+            && self.id.len() > 2
+            && self.id.len() <= 200
+            && ["UC", "MPLA", "MPRE"]
+                .iter()
+                .any(|prefix| self.id.strip_prefix(prefix).is_some_and(|s| !s.is_empty()))
+            && self
+                .id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    }
+    pub fn endpoint(&self) -> Value {
+        json!({"browseEndpoint":{"browseId":self.id}})
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Item {
+    #[serde(default, rename = "artistLinks", skip_serializing_if = "Vec::is_empty")]
+    pub artist_links: Vec<Credit>,
+    #[serde(default, rename = "albumLink", skip_serializing_if = "Option::is_none")]
+    pub album_link: Option<Credit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -286,6 +315,13 @@ pub fn parse_item(node: &Value) -> Option<Item> {
         "MUSIC_PAGE_TYPE_ARTIST" => "artist",
         "MUSIC_PAGE_TYPE_ALBUM" => "album",
         "MUSIC_PAGE_TYPE_PLAYLIST" => "playlist",
+        _ if endpoint.get("browseEndpoint").is_some()
+            && (id.starts_with("UC") || id.starts_with("MPLA")) =>
+        {
+            "artist"
+        }
+        _ if endpoint.get("browseEndpoint").is_some() && id.starts_with("MPRE") => "album",
+        _ if endpoint.get("browseEndpoint").is_some() && id.starts_with("VL") => "playlist",
         _ => kind,
     }
     .to_owned();
@@ -301,7 +337,55 @@ pub fn parse_item(node: &Value) -> Option<Item> {
     } else {
         duration
     };
+    // Credits come only from visible text runs, never menu/channel avatars.
+    let mut artist_links = Vec::new();
+    let mut album_link = None;
+    fn credits(node: &Value, artists: &mut Vec<Credit>, album: &mut Option<Credit>) {
+        if let Some(runs) = node.get("runs").and_then(Value::as_array) {
+            for run in runs {
+                let Some(id) = run
+                    .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                    .and_then(Value::as_str)
+                    .filter(|s| {
+                        s.len() <= 200
+                            && s.bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                    })
+                else {
+                    continue;
+                };
+                let name = run["text"].as_str().unwrap_or_default().trim();
+                if name.is_empty() || name.len() > 512 {
+                    continue;
+                }
+                let credit = Credit {
+                    id: id.into(),
+                    name: name.into(),
+                };
+                if (id.starts_with("UC") || id.starts_with("MPLA"))
+                    && artists.len() < 16
+                    && !artists.iter().any(|a| a.id == id)
+                {
+                    artists.push(credit)
+                } else if id.starts_with("MPRE") && album.is_none() {
+                    *album = Some(credit)
+                }
+            }
+        }
+    }
+    for key in ["subtitle", "longBylineText", "shortBylineText"] {
+        credits(&r[key], &mut artist_links, &mut album_link)
+    }
+    for col in cols.into_iter().flatten().skip(1) {
+        credits(
+            &col["musicResponsiveListItemFlexColumnRenderer"]["text"],
+            &mut artist_links,
+            &mut album_link,
+        )
+    }
     Some(Item {
+        artist_links,
+        album_link,
         source: None,
         album: None,
         available: None,
@@ -810,6 +894,26 @@ pub fn search_feed(data: &Value, authenticated: bool) -> Feed {
     } else {
         collect_sections(tab, &mut sections);
     }
+    if sections.is_empty() {
+        // Search can append bare rows instead of musicShelfContinuation.
+        for key in ["onResponseReceivedCommands", "onResponseReceivedActions"] {
+            for command in data[key].as_array().into_iter().flatten() {
+                if let Some(rows) = command
+                    .pointer("/appendContinuationItemsAction/continuationItems")
+                    .and_then(Value::as_array)
+                {
+                    let items = rows.iter().filter_map(parse_item).collect::<Vec<_>>();
+                    if !items.is_empty() {
+                        sections.push(Section {
+                            title: String::new(),
+                            subtitle: String::new(),
+                            items,
+                        })
+                    }
+                }
+            }
+        }
+    }
     // Search tokens must never be passed to browse.
     Feed {
         sections,
@@ -824,42 +928,14 @@ pub fn search_feed(data: &Value, authenticated: bool) -> Feed {
     }
 }
 
-pub fn extend_search(feed: &mut Feed, songs: Feed) {
-    let mut seen: std::collections::HashSet<_> = feed
-        .sections
-        .iter()
-        .flat_map(|s| s.items.iter())
-        .map(|i| i.id.clone())
-        .collect();
-    let items: Vec<_> = songs
-        .sections
-        .into_iter()
-        .flat_map(|s| s.items)
-        .filter(|i| i.kind == "song" && i.id.len() == 11 && seen.insert(i.id.clone()))
-        .take(40)
-        .collect();
-    if !items.is_empty() {
-        feed.sections.push(Section {
-            title: "Ещё треки".into(),
-            subtitle: String::new(),
-            items,
-        });
-    }
-}
-
 #[test]
-fn catalog_search_preserves_top_hit_and_adds_unique_songs() {
+fn catalog_search_keeps_top_hit_and_ignores_library_tab() {
     let card = |id: &str| json!({"musicCardShelfRenderer":{"title":{"runs":[{"text":"Track","navigationEndpoint":{"watchEndpoint":{"videoId":id}}}]}}});
     let tab = |id: &str| json!({"tabRenderer":{"content":card(id)}});
     let data = json!({"contents":{"tabbedSearchResultsRenderer":{"tabs":[tab("aaaaaaaaaaa"),tab("bbbbbbbbbbb")]}}});
-    let mut result = search_feed(&data, false);
-    extend_search(
-        &mut result,
-        search_feed(&json!([card("aaaaaaaaaaa"), card("ccccccccccc")]), false),
-    );
-    assert_eq!(result.sections.len(), 2);
+    let result = search_feed(&data, false);
+    assert_eq!(result.sections.len(), 1);
     assert_eq!(result.sections[0].items[0].id, "aaaaaaaaaaa");
-    assert_eq!(result.sections[1].items[0].id, "ccccccccccc");
 }
 
 #[test]
@@ -883,4 +959,72 @@ fn flat_music_search_keeps_server_order_and_browse_targets() {
         ["aaaaaaaaaaa", "VLPLtest", "bbbbbbbbbbb"]
     );
     assert_eq!(results[1].kind, "playlist");
+}
+
+#[test]
+fn catalog_types_and_credit_navigation_do_not_depend_on_page_type() {
+    let run = |id: &str, name: &str| json!({"text":name,"navigationEndpoint":{"browseEndpoint":{"browseId":id}}});
+    let row = |id: &str| {
+        json!({"musicResponsiveListItemRenderer":{
+            "navigationEndpoint":{"browseEndpoint":{"browseId":id}},
+            "flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Result"}]}}}]
+        }})
+    };
+    assert_eq!(parse_item(&row("UCartist")).unwrap().kind, "artist");
+    assert_eq!(parse_item(&row("MPREalbum")).unwrap().kind, "album");
+    assert_eq!(parse_item(&row("VLplaylist")).unwrap().kind, "playlist");
+    let data = json!({"musicResponsiveListItemRenderer":{
+        "playlistItemData":{"videoId":"abcdefghijk"},
+        "flexColumns":[
+            {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Synthetic track"}]}}},
+            {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[run("UCfirst","First"),{"text":" & "},run("UCsecond","Second"),{"text":" • "},run("MPREalbum","Album")]}}}
+        ],
+        "menu":{"runs":[run("UCavatar","Wrong account")]}
+    }});
+    let item = parse_item(&data).unwrap();
+    assert_eq!(
+        item.artist_links
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect::<Vec<_>>(),
+        ["UCfirst", "UCsecond"]
+    );
+    assert_eq!(item.album_link.unwrap().id, "MPREalbum");
+}
+
+#[test]
+fn search_continuation_rows_stay_ranked_without_library_tab_leakage() {
+    let row = |id: &str| json!({"musicResponsiveListItemRenderer":{"title":id,"navigationEndpoint":{"browseEndpoint":{"browseId":id}}}});
+    let data = json!({"onResponseReceivedCommands":[{"appendContinuationItemsAction":{"continuationItems":[row("UCfirst"),row("MPREsecond"),{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"next"}}}}]}}]});
+    let feed = search_feed(&data, false);
+    assert_eq!(
+        feed.sections[0]
+            .items
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        ["UCfirst", "MPREsecond"]
+    );
+    assert!(
+        feed.continuation.is_none(),
+        "only search service may wrap a search cursor"
+    );
+}
+
+#[test]
+fn video_id_prefix_cannot_turn_a_track_into_an_artist() {
+    let item=parse_item(&json!({"musicResponsiveListItemRenderer":{"title":"Synthetic","navigationEndpoint":{"watchEndpoint":{"videoId":"UCabcdefghi"}}}})).unwrap();
+    assert_eq!(item.kind, "song");
+    for id in [
+        "UC/invalid",
+        "UCoutside?token=x",
+        "https://outside.invalid",
+        "MPRE",
+    ] {
+        let c = Credit {
+            id: id.into(),
+            name: "Synthetic".into(),
+        };
+        assert!(!c.valid());
+    }
 }

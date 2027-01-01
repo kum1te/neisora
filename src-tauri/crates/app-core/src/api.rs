@@ -1318,31 +1318,8 @@ impl Api {
                 }
             };
         }
-        let all = self.request_for_session("search", json!({"query":query}), epoch);
-        let songs = self.request_for_session(
-            "search",
-            json!({"query":query,"params":"EgWKAQIIAWoMEA4QChADEAQQCRAF"}),
-            epoch,
-        );
-        let (all, songs) = tokio::join!(
-            all,
-            tokio::time::timeout(std::time::Duration::from_secs(5), songs)
-        );
-        let auth = self.authenticated().await;
-        if epoch != self.session_generation() {
-            return Err("Сессия изменилась".into());
-        }
-        match (all, songs) {
-            (Ok(data), extra) => {
-                let mut feed = model::search_feed(&data, auth);
-                if let Ok(Ok(songs)) = extra {
-                    model::extend_search(&mut feed, model::search_feed(&songs, auth));
-                }
-                Ok(feed)
-            }
-            (Err(_), Ok(Ok(data))) => Ok(model::search_feed(&data, auth)),
-            (Err(error), _) => Err(error),
-        }
+        self.catalog_search(query, crate::search::Filter::All, None)
+            .await
     }
 
     pub async fn next(&self, endpoint: Value) -> Result<Queue, String> {

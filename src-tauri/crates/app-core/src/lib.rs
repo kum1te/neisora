@@ -22,6 +22,7 @@ pub mod network;
 pub mod platform;
 pub mod playlists;
 pub mod queue;
+pub mod search;
 pub mod session;
 pub mod sharing;
 #[cfg(target_os = "linux")]

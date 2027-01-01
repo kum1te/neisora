@@ -135,8 +135,8 @@ Rectangle {
                 cacheDecoded:false
                 radius:17;shadowEnabled:true;color:Theme.surface;placeholderSize:70;placeholderColor:Theme.text
             }
-            T { Layout.fillWidth: true; Layout.topMargin:view.app.compact ? 14 : view.height<760 ? 16 : 25; text: view.current.title || ""; font.pixelSize:view.app.compact ? 20 : view.height<=540 ? 20 : view.app.mobile ? 21 : view.height<=760 ? 23 : Math.min(32,Math.max(21,view.width*.021)); font.weight:Theme.cssWeight(630);font.letterSpacing:-.8;cssLineHeight:1.2; wrapMode: Text.WordWrap; maximumLineCount:view.app.compact ? 1 : 2 }
-            T { Layout.fillWidth: true; Layout.topMargin:view.app.compact ? 5 : 9; text: (view.current.subtitle || "").split("•")[0].trim(); font.pixelSize:view.app.mobile ? 12 : 14; color: Theme.muted }
+            TextLink { onClicked:view.app.openDetails(view.current);Layout.fillWidth: true; Layout.topMargin:view.app.compact ? 14 : view.height<760 ? 16 : 25; text: view.current.title || ""; font.pixelSize:view.app.compact ? 20 : view.height<=540 ? 20 : view.app.mobile ? 21 : view.height<=760 ? 23 : Math.min(32,Math.max(21,view.width*.021)); font.weight:Theme.cssWeight(630);font.letterSpacing:-.8;cssLineHeight:1.2; wrapMode: Text.WordWrap; maximumLineCount:view.app.compact ? 1 : 2 }
+            ArtistCredit {Layout.fillWidth:true;Layout.topMargin:view.app.compact ? 5 : 9;app:view.app;entry:view.current;pixelSize:view.app.mobile ? 12 : 14}
             MusicSlider {objectName:"expandedSeekSlider";Accessible.name:Theme.t("Позиция трека"); Layout.fillWidth: true; Layout.topMargin:view.app.compact ? 16 : view.height<=540 ? 12 : view.height<=760 ? 19 : 26;from:0; to: Math.max(1,vm.duration || 0); modelValue: view.visible ? (vm.position || 0) : 0; enabled: !view.app.multiGuest && vm.duration>0; editScope:String(vm.playbackGeneration || "0");onCommitted:(newValue,scope)=>backend.command("seek",{value:newValue,generation:scope}) }
             RowLayout {Layout.fillWidth:true;Layout.topMargin:11
                 T { text: view.visible ? view.app.time(vm.position) : ""; font.pixelSize: 10; color: Theme.muted }

@@ -46,7 +46,7 @@
 
 using Dispatch = void (*)(const char *, size_t);
 
-static void captureWindow(QQuickWindow *window,const QString &path);
+static void captureWindow(QQuickWindow *window,const QString &path,std::function<void(bool)> completed = {});
 static bool clickControl(QQuickWindow *window,const char *name,double fraction);
 class TrackModel final : public QAbstractListModel {
     Q_OBJECT
@@ -219,11 +219,12 @@ public:
         return true;
     }
     Q_INVOKABLE void captureFixture(QQuickWindow *window,const QString &path) {
-        if(window && window->property("fixtureRendering").toBool() && path.startsWith("/tmp/neisora-qt-") && path.endsWith(".png"))captureWindow(window,path);
+        if(window && window->property("fixtureRendering").toBool() && path.startsWith("/tmp/neisora-qt-") && path.endsWith(".png"))captureWindow(window,path,[this,path](bool saved){emit fixtureCaptured(path,saved);});
     }
     Q_INVOKABLE bool clickFixture(QQuickWindow *window,const QString &name) {return window && window->property("fixtureRendering").toBool() && clickControl(window,name.toUtf8().constData(),.5);}
     Q_INVOKABLE bool revealFixture(QQuickWindow *window,const QString &name) {
         if(!window || !window->property("fixtureRendering").toBool())return false;
+        window->grabWindow(); // Settle resize/polish on an unexposed workspace.
         QQuickItem *target=nullptr;
         std::function<void(QQuickItem *)> find=[&](QQuickItem *item){if(target)return;if(item->objectName()==name){target=item;return;}for(auto *child:item->childItems())find(child);};
         find(window->contentItem());if(!target)return false;
@@ -293,6 +294,11 @@ public:
             const auto request = event["viewGeneration"].toString().toULongLong();
             if (request < viewGeneration) return;
             viewGeneration = request;
+        }
+        if(event.contains("banGeneration")) {
+            const auto request=event["banGeneration"].toString().toULongLong();
+            if(request<banGeneration)return;
+            banGeneration=request;
         }
         if(event.contains("choicesGeneration")) {
             const auto request=event["choicesGeneration"].toString().toULongLong();
@@ -400,6 +406,9 @@ public:
         if (!clockOnly) emit stateChanged();
     }
 signals:
+#ifdef NEISORA_UI_FIXTURES
+    void fixtureCaptured(const QString &path,bool saved);
+#endif
     void windowRequested(const QString &action);
     void stateChanged();
     void artworkChanged(const QString &key, const QString &url);
@@ -421,7 +430,7 @@ private:
     }
     TrackModel queueModel, libraryModel, feedModel, choicesModel;
     PresentationMap presentation;
-    quint64 libraryViewGeneration = 0, choicesGeneration = 0, viewGeneration = 0, playerViewGeneration = 0, accountViewGeneration = 0, playIntentGeneration = 0;
+    quint64 banGeneration = 0, libraryViewGeneration = 0, choicesGeneration = 0, viewGeneration = 0, playerViewGeneration = 0, accountViewGeneration = 0, playIntentGeneration = 0;
     QVariantMap stateMap, images,imageSizes,imagePriorities;
     QStringList imageOrder;
     QVariantList feedSections;
@@ -464,13 +473,15 @@ extern "C" void neisora_qt_publish(const char *data, size_t size) {
     }
 }
 
-static void captureWindow(QQuickWindow *window, const QString &path) {
+static void captureWindow(QQuickWindow *window, const QString &path,std::function<void(bool)> completed) {
     // On an unexposed Wayland workspace grabWindow can read the previous-size
     // swapchain. Grab the actual root scene at its current size instead.
     const auto capture = window->contentItem()->grabToImage(window->size() * window->devicePixelRatio());
-    if (!capture) { qWarning("Qt capture failed to schedule"); return; }
-    QObject::connect(capture.data(), &QQuickItemGrabResult::ready, window, [capture, path] {
-        if (!capture->saveToFile(path)) qWarning("Qt capture failed to save");
+    if (!capture) { qWarning("Qt capture failed to schedule"); if(completed)completed(false); return; }
+    QObject::connect(capture.data(), &QQuickItemGrabResult::ready, window, [capture, path, completed] {
+        const bool saved=capture->saveToFile(path);
+        if (!saved) qWarning("Qt capture failed to save");
+        if(completed)completed(saved);
     }, Qt::SingleShotConnection);
     // Hidden workspaces do not deliver regular frame callbacks. Force one render
     // so Qt can finish the item capture; discard the stale swapchain readback.

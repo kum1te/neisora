@@ -11,6 +11,11 @@ QtObject {
         return Object.prototype.hasOwnProperty.call(English.messages,source) ? English.messages[source] : source
     }
     property bool reducedMotion: false
+    property bool windowExposed:true
+    readonly property bool motion:!reducedMotion && windowExposed
+    readonly property int feedbackDuration:motion ? 120 : 0
+    readonly property int enterDuration:motion ? 190 : 0
+    readonly property int exitDuration:motion ? 130 : 0
     readonly property string fontFamily:Qt.application.font.family
     readonly property var value: backend.state.theme || ({})
     readonly property color accent: value.accent || "#d5c6ff"

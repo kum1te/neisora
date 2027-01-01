@@ -244,37 +244,9 @@ ScrollView {
                     }
                 }
             }
-            UiButton {
-                text:Theme.t("Добавить текущий трек")
-                enabled:!!page.vm.current?.id && !page.vm.bans?.entries.some(e=>e.id===page.vm.current.id)
-                onClicked:backend.command("ban-track",{key:"current",generation:page.vm.playbackGeneration})
-            }
-            Flow {
-                Layout.fillWidth:true;spacing:8
-                Repeater {
-                    model:page.vm.current?.artists || []
-                    UiButton {
-                        required property string modelData
-                        width:Math.min(implicitWidth,parent.width)
-                        text:Theme.t("Пропускать артиста")+" · "+modelData
-                        onClicked:backend.command("ban-artist",{key:"current",generation:page.vm.playbackGeneration,artist:modelData})
-                    }
-                }
-            }
-            ListView {
-                Layout.fillWidth:true
-                Layout.preferredHeight:Math.min(count*44,220)
-                model:page.vm.bans?.entries || []
-                clip:true
-                ScrollBar.vertical:UiScrollBar {}
-                delegate:RowLayout {
-                    required property var modelData
-                    height:44;width:ListView.view.width
-                    T {Layout.fillWidth:true;Layout.minimumWidth:0;text:modelData.id.startsWith("artist:") ? Theme.t("Артист")+" · "+modelData.title : modelData.title+" · "+modelData.artist;elide:Text.ElideRight}
-                    IconButton {glyph:"trash";text:Theme.t("Убрать из банлиста");onClicked:backend.command("unban-track",{id:modelData.id})}
-                }
-            }
+            BanlistPane {Layout.fillWidth:true;app:page.app;routeActive:page.routeActive}
         }
+
         Section {
             heading:Theme.t("Обновления");glyph:"refresh"
             description:Theme.t("Установка начинается только с твоего согласия.")

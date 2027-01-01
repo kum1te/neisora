@@ -6,11 +6,20 @@ struct Entry {
     id: String,
     title: String,
     artist: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct List {
     enabled: bool,
     entries: Vec<Entry>,
+}
+
+#[derive(Default)]
+pub(super) struct Search {
+    pub catalog: Catalog,
+    pub account: u64,
+    pub request: u64,
 }
 
 fn normalize(s: &str) -> String {
@@ -97,6 +106,85 @@ fn title(s: &str, artist: &str) -> String {
     normalize(base)
 }
 impl List {
+    fn add(&mut self, item: &Item, artist_name: Option<&str>) -> Result<(), String> {
+        if item.title.trim().is_empty()
+            || item.title.chars().any(char::is_control)
+            || item.title.len() > 2048
+            || item.subtitle.len() > 2048
+            || self.entries.len() >= 500
+        {
+            return Err("Банлист заполнен".into());
+        }
+        if artist_name.is_some() {
+            let (name, channel) = if item.kind == "artist" {
+                if !(neisora_core::model::Credit {
+                    id: item.id.clone(),
+                    name: item.title.clone(),
+                })
+                .valid()
+                    || artist_name != Some(item.title.as_str())
+                    || !(item.id.starts_with("UC") || item.id.starts_with("MPLA"))
+                {
+                    return Err("Список обновился".into());
+                }
+                (item.title.clone(), Some(item.id.clone()))
+            } else if item.kind == "song" {
+                let names = if item.artist_links.is_empty() {
+                    artists(&item.subtitle)
+                } else {
+                    item.artist_links.iter().map(|a| a.name.clone()).collect()
+                };
+                let name = names
+                    .into_iter()
+                    .find(|n| artist_name == Some(n.as_str()))
+                    .ok_or("Список обновился")?;
+                let channel = item
+                    .artist_links
+                    .iter()
+                    .find(|a| a.name == name)
+                    .map(|a| a.id.clone());
+                (name, channel)
+            } else {
+                return Err("Выбери артиста".into());
+            };
+            let id = format!(
+                "artist:{}",
+                channel
+                    .as_deref()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| normalize(&name))
+            );
+            if !self.entries.iter().any(|e| e.id == id) {
+                self.entries.push(Entry {
+                    id,
+                    title: name,
+                    artist: String::new(),
+                    channel,
+                })
+            }
+        } else {
+            if item.kind != "song"
+                || !(neisora_core::local_music::valid_id(&item.id)
+                    || (item.id.len() == 11
+                        && item
+                            .id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))))
+            {
+                return Err("Выбери трек".into());
+            }
+            if !self.entries.iter().any(|e| e.id == item.id) {
+                self.entries.push(Entry {
+                    id: item.id.clone(),
+                    title: item.title.clone(),
+                    artist: artist(&item.subtitle),
+                    channel: None,
+                })
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn load(dir: &std::path::Path) -> Result<Self, String> {
         let path = dir.join("blocked-tracks.json");
         let err = "Не удалось прочитать банлист";
@@ -116,12 +204,25 @@ impl List {
         if !self.enabled || self.entries.is_empty() {
             return false;
         }
-        if self.entries.iter().any(|e| e.id.starts_with("artist:")) {
-            for name in artists(&item.subtitle) {
-                let key = format!("artist:{}", normalize(&name));
-                if self.entries.iter().any(|e| e.id == key) {
-                    return true;
+        let names = if item.artist_links.is_empty() {
+            artists(&item.subtitle)
+        } else {
+            item.artist_links.iter().map(|a| a.name.clone()).collect()
+        };
+        for entry in self.entries.iter().filter(|e| e.id.starts_with("artist:")) {
+            if let Some(channel) = &entry.channel {
+                if !item.artist_links.is_empty() {
+                    if item.artist_links.iter().any(|a| &a.id == channel) {
+                        return true;
+                    }
+                    continue;
                 }
+            }
+            if names
+                .iter()
+                .any(|name| normalize(name) == normalize(&entry.title))
+            {
+                return true;
             }
         }
         let a = artist(&item.subtitle);
@@ -137,6 +238,83 @@ impl List {
     }
 }
 impl Backend {
+    pub(super) fn ban_state(&self, request: u64, account: u64, patch: Value) {
+        publish(
+            json!({"type":"state","banGeneration":request.to_string(),"accountGeneration":account.to_string(),"state":patch}),
+        );
+    }
+
+    pub(super) async fn search_bans(
+        self: &Arc<Self>,
+        args: &Value,
+        request: u64,
+    ) -> Result<(), String> {
+        let account = self.api.session_generation();
+        if self.ban_request.load(Ordering::Acquire) != request {
+            return Ok(());
+        }
+        let query = args["query"].as_str().unwrap_or_default().trim();
+        {
+            let mut active = self.ban_search.lock().unwrap();
+            // A newer query can register between the outer check and this lock.
+            if self.ban_request.load(Ordering::Acquire) != request
+                || self.api.session_generation() != account
+            {
+                return Ok(());
+            }
+            *active = Search {
+                account,
+                request,
+                ..Search::default()
+            };
+        }
+        self.ban_state(request,account,
+            json!({"banResults":[],"banSearchLoading":!query.is_empty(),"banSearchError":"","banSearchDone":false}),
+        );
+        if query.is_empty() {
+            return Ok(());
+        }
+        let filter = serde_json::from_value(args["filter"].clone())
+            .unwrap_or(neisora_core::search::Filter::Songs);
+        let result = self.api.search_filtered(query.into(), filter).await;
+        let mut active = self.ban_search.lock().unwrap();
+        if self.ban_request.load(Ordering::Acquire) != request
+            || self.api.session_generation() != account
+            || active.request != request
+        {
+            return Ok(());
+        }
+        match result {
+            Ok(feed) => {
+                let mut results = Vec::new();
+                let mut seen = HashSet::new();
+                for item in feed
+                    .sections
+                    .into_iter()
+                    .flat_map(|s| s.items)
+                    .filter(|i| {
+                        if filter == neisora_core::search::Filter::Artists {
+                            i.kind == "artist"
+                        } else {
+                            i.kind == "song"
+                        }
+                    })
+                    .filter(|i| seen.insert(i.id.clone()))
+                    .take(40)
+                {
+                    let key = format!("ban:{request}:{}", results.len());
+                    results.push(present(&item, &key));
+                    active.catalog.insert(key, item);
+                }
+                self.ban_state(request,account,json!({"banResults":results,"banSearchLoading":false,"banSearchDone":true}));
+            }
+            Err(_) => self.ban_state(request,account,
+                json!({"banResults":[],"banSearchLoading":false,"banSearchDone":true,"banSearchError":"Поиск не загрузился. Повтори запрос."}),
+            ),
+        }
+        Ok(())
+    }
+
     pub(super) fn blocked(&self, item: &Item) -> bool {
         self.bans.lock().unwrap().blocks(item)
     }
@@ -161,40 +339,14 @@ impl Backend {
                 let item = self
                     .item_for_key(args["key"].as_str().unwrap_or_default())
                     .ok_or("Список обновился")?;
-                if item.kind != "song"
-                    || !(neisora_core::local_music::valid_id(&item.id)
-                        || (item.id.len() == 11
-                            && item
-                                .id
-                                .bytes()
-                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))))
-                    || item.title.len() > 2048
-                    || item.subtitle.len() > 2048
-                    || list.entries.len() >= 500
-                {
-                    return Err("Не удалось добавить трек".into());
-                }
-                if action == "ban-artist" {
-                    let names = artists(&item.subtitle);
-                    let name = names
-                        .iter()
-                        .find(|name| args["artist"] == name.as_str())
-                        .ok_or("Список обновился")?;
-                    let id = format!("artist:{}", normalize(name));
-                    if !list.entries.iter().any(|e| e.id == id) {
-                        list.entries.push(Entry {
-                            id,
-                            title: name.clone(),
-                            artist: String::new(),
-                        });
-                    }
-                } else if !list.entries.iter().any(|e| e.id == item.id) {
-                    list.entries.push(Entry {
-                        id: item.id,
-                        title: item.title,
-                        artist: artist(&item.subtitle),
-                    });
-                }
+                list.add(
+                    &item,
+                    if action == "ban-artist" {
+                        Some(args["artist"].as_str().ok_or("Выбери артиста")?)
+                    } else {
+                        None
+                    },
+                )?;
             }
             "unban-track" => list.entries.retain(|e| args["id"] != e.id),
             "enable-bans" => list.enabled = args["enabled"] == true,
@@ -243,6 +395,7 @@ fn alternative_versions_require_artist_and_title() {
             id: "first".into(),
             title: "Night (Live)".into(),
             artist: "band".into(),
+            channel: None,
         }],
     };
     let mut item:Item=serde_json::from_value(json!({"id":"second","title":"Band - NIGHT (Official Video)","subtitle":"Песня • Band • Album","image":"","kind":"song","endpoint":{},"duration":"","selected":false})).unwrap();
@@ -265,6 +418,7 @@ fn artist_bans_match_credits_but_not_album_or_substrings() {
             id: "artist:band".into(),
             title: "Band".into(),
             artist: String::new(),
+            channel: None,
         }],
     };
     let mut item:Item=serde_json::from_value(json!({"id":"abcdefghijk","title":"Any","subtitle":"Трек • Other & BAND • Album","image":"","kind":"song","endpoint":{},"duration":"","selected":false})).unwrap();
@@ -275,4 +429,48 @@ fn artist_bans_match_credits_but_not_album_or_substrings() {
     assert!(list.blocks(&item));
     list.enabled = false;
     assert!(!list.blocks(&item));
+}
+
+#[test]
+fn artist_channel_distinguishes_namesakes_and_keeps_legacy_names() {
+    let mut list:List=serde_json::from_value(json!({"enabled":true,"entries":[{"id":"artist:UCfirst","title":"Band","artist":"","channel":"UCfirst"}]})).unwrap();
+    let mut item:Item=serde_json::from_value(json!({"id":"abcdefghijk","title":"Synthetic","subtitle":"Band","image":"","kind":"song","endpoint":{},"duration":"","selected":false,"artistLinks":[{"id":"UCsecond","name":"Band"}]})).unwrap();
+    assert!(!list.blocks(&item));
+    item.artist_links[0].id = "UCfirst".into();
+    item.artist_links[0].name = "Renamed band".into();
+    assert!(list.blocks(&item));
+    item.artist_links.clear();
+    assert!(list.blocks(&item), "fallback when provider omitted credits");
+    list.entries[0].channel = None;
+    list.entries[0].id = "artist:band".into();
+    assert!(list.blocks(&item), "old files remain supported");
+    list.enabled = false;
+    assert!(!list.blocks(&item));
+}
+
+#[test]
+fn search_candidates_can_be_blocked_without_playback_and_reject_wrong_types() {
+    let mut list = List {
+        enabled: true,
+        entries: vec![],
+    };
+    let artist:Item=serde_json::from_value(json!({"id":"UCartist","title":"Synthetic Artist","subtitle":"Artist","image":"","kind":"artist","endpoint":{"browseEndpoint":{"browseId":"UCartist"}},"duration":"","selected":false})).unwrap();
+    assert!(
+        list.add(&artist, None).is_err(),
+        "artist cannot become a track ban"
+    );
+    assert!(list.add(&artist, Some("Forged name")).is_err());
+    list.add(&artist, Some(&artist.title)).unwrap();
+    list.add(&artist, Some(&artist.title)).unwrap();
+    assert_eq!(list.entries.len(), 1);
+    assert_eq!(list.entries[0].channel.as_deref(), Some("UCartist"));
+    let mut song = artist.clone();
+    song.kind = "song".into();
+    song.id = "abcdefghijk".into();
+    song.subtitle = "Synthetic Artist".into();
+    assert!(list.blocks(&song));
+    list.add(&song, None).unwrap();
+    assert_eq!(list.entries.len(), 2);
+    let restored: List = serde_json::from_slice(&serde_json::to_vec(&list).unwrap()).unwrap();
+    assert!(restored.blocks(&song));
 }

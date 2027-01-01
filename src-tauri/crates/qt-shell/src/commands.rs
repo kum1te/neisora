@@ -257,6 +257,22 @@ enum Command {
     },
     Search {
         query: String,
+        #[serde(default)]
+        filter: neisora_core::search::Filter,
+    },
+    BanSearch {
+        query: String,
+        #[serde(default)]
+        filter: neisora_core::search::Filter,
+    },
+    Details {
+        key: String,
+        #[serde(default)]
+        artist: Option<usize>,
+        #[serde(default)]
+        album: bool,
+        #[serde(default)]
+        generation: String,
     },
     Browse {
         key: String,
@@ -495,8 +511,25 @@ pub(super) fn parse(raw: &[u8]) -> Option<(String, Value, Option<u64>)> {
             (mode == "off" || mode == "track") && minutes == 0
                 || mode == "minutes" && (1..=1440).contains(&minutes)
         }
-        Command::Search { query } | Command::PlaylistSearch { query } => {
+        Command::Search { query, .. } | Command::PlaylistSearch { query } => {
             !query.trim().is_empty() && bounded(&query, 512)
+        }
+        Command::BanSearch { query, filter } => {
+            bounded(&query, 512)
+                && matches!(
+                    filter,
+                    neisora_core::search::Filter::Songs | neisora_core::search::Filter::Artists
+                )
+        }
+        Command::Details {
+            key,
+            artist,
+            generation,
+            ..
+        } => {
+            bounded(&key, 128)
+                && artist.is_none_or(|a| a < 16)
+                && (key != "current" || generation.parse::<u64>().is_ok())
         }
         Command::Local {
             query,
@@ -508,7 +541,7 @@ pub(super) fn parse(raw: &[u8]) -> Option<(String, Value, Option<u64>)> {
             artist,
             generation,
         } => {
-            bounded(&artist, 256)
+            bounded(&artist, 512)
                 && !artist.is_empty()
                 && bounded(&key, 128)
                 && (key != "current" || generation.parse::<u64>().is_ok())
@@ -635,5 +668,26 @@ mod multi_tests {
         let oversized=serde_json::to_vec(&serde_json::json!({"action":"multi-join","name":"Guest","invitation":"a".repeat(8193)})).unwrap();
         assert!(parse(&oversized).is_none());
         assert!(parse(br#"{"action":"multi-remote-control","command":"pause"}"#).is_none());
+    }
+}
+
+#[test]
+fn catalog_and_navigation_commands_are_typed_and_bounded() {
+    for raw in [
+        r#"{"action":"search","query":"Synthetic","filter":"artists"}"#,
+        r#"{"action":"search","query":"Synthetic","filter":"albums"}"#,
+        r#"{"action":"ban-search","query":"","filter":"songs"}"#,
+        r#"{"action":"details","key":"current","generation":"2","artist":0}"#,
+    ] {
+        assert!(parse(raw.as_bytes()).is_some(), "{raw}")
+    }
+    for raw in [
+        r#"{"action":"search","query":"Synthetic","filter":"arbitrary"}"#,
+        r#"{"action":"ban-search","query":"Synthetic","filter":"albums"}"#,
+        r#"{"action":"details","key":"current","artist":0}"#,
+        r#"{"action":"details","key":"row","artist":16}"#,
+        r#"{"action":"details","key":"row","endpoint":{"url":"https://outside.invalid"}}"#,
+    ] {
+        assert!(parse(raw.as_bytes()).is_none(), "{raw}")
     }
 }

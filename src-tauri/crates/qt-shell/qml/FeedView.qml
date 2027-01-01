@@ -175,6 +175,14 @@ Flickable {
                 }
             }
             Flow {
+                objectName:"searchFilters"
+                width:parent.width;spacing:8;visible:app.page==="search"
+                Repeater {
+                    model:[{id:"all",label:Theme.t("Все")},{id:"songs",label:Theme.t("Треки")},{id:"albums",label:Theme.t("Альбомы")},{id:"artists",label:Theme.t("Артисты")},{id:"playlists",label:Theme.t("Плейлисты")}]
+                    UiButton {required property var modelData;objectName:"searchFilter-"+modelData.id;text:modelData.label;primary:(app.vm.searchFilter || "all")===modelData.id;implicitHeight:34;onClicked:backend.command("search",{query:app.vm.searchQuery,filter:modelData.id})}
+                }
+            }
+            Flow {
                 width:parent.width;spacing:10
                 visible:feed.collectionActions
                 UiBusyButton {objectName:"saveCollectionButton";implicitHeight:40;busy:!!app.vm.collectionBusy;text:app.vm.collection?.saved ? Theme.t("В медиатеке") : Theme.t("Сохранить в медиатеку");icon.source:"qrc:/icons/"+(app.vm.collection?.saved ? "bookmark-check" : "bookmark")+".svg";enabled:!busy;onClicked:backend.command("save-collection",{saved:!app.vm.collection.saved,generation:app.vm.pageGeneration})}
@@ -346,7 +354,7 @@ Flickable {
                     contentItem: Column {spacing:0
                         Cover { objectName:"cardArt-"+card.modelData.key;placeholderSize:35;placeholderColor:"#82718f";placeholderGradient:true;width: card.width; height: width; imageKey: card.modelData.image || ""; pixelSize:256;outlineWidth:app.frosted ? 1 : 0;outlineColor:Theme.line;radius:card.modelData.kind==="artist" ? width/2 : app.frosted ? 15 : 11
                             imageZoom:card.hovered ? 1.035 : 1
-                            Behavior on imageZoom {NumberAnimation {duration:250;easing.type:Easing.BezierSpline;easing.bezierCurve:[.25,.1,.25,1,1,1]}}
+                            Behavior on imageZoom {enabled:Theme.motion;NumberAnimation {duration:250;easing.type:Easing.BezierSpline;easing.bezierCurve:[.25,.1,.25,1,1,1]}}
                             IconButton {
                                 id:cardPlay
                                 objectName:"cardPlay-"+card.modelData.key
@@ -356,8 +364,8 @@ Flickable {
                                 anchors.bottom:parent.bottom;anchors.right:parent.right;anchors.margins:9
                                 prominent:true;glyph:playing ? "pause-filled" : "play-filled";text:playing ? Theme.t("Пауза") : Theme.t("Слушать");implicitWidth:app.frosted ? 34 : 38
                                 visible:card.modelData.kind!=="artist";opacity:revealed ? 1 : 0
-                                Behavior on opacity {NumberAnimation {duration:150}}
-                                transform:Translate {y:cardPlay.revealed ? 0 : 4;Behavior on y {NumberAnimation {duration:150}}}
+                                Behavior on opacity {enabled:Theme.motion;NumberAnimation {duration:150}}
+                                transform:Translate {y:cardPlay.revealed ? 0 : 4;Behavior on y {enabled:Theme.motion;NumberAnimation {duration:150}}}
                                 busy:app.vm.pendingKey===card.modelData.key && !!app.vm.queueLoading
                                 onClicked:feed.playCard(card.modelData)
                             }
@@ -370,10 +378,10 @@ Flickable {
                             contentItem:T {verticalAlignment:Text.AlignVCenter;text:card.modelData.title || "";font.pixelSize:13;font.weight:Theme.cssWeight(550);color:cardTitle.hovered ? Theme.accent : Theme.text}
                             background:Item {}
                             Rectangle {anchors.fill:parent;anchors.margins:-6;color:"transparent";border.width:2;border.color:Theme.accent;visible:cardTitle.visualFocus}
-                            onClicked:app.perform(card.modelData)
+                            onClicked:app.openDetails(card.modelData)
                         }
                         Item {width:1;height:4}
-                        T {width:parent.width;height:17.6;verticalAlignment:Text.AlignVCenter;text:card.modelData.subtitle || "";font.pixelSize:11;color:Theme.muted}
+                        ArtistCredit {width:parent.width;height:17.6;app:feed.app;entry:card.modelData;pixelSize:11}
                         Row {
                             visible:card.modelData.kind==="song";width:parent.width;height:visible ? 32 : 0
                             topPadding:5;spacing:3;layoutDirection:Qt.RightToLeft
@@ -440,7 +448,7 @@ Flickable {
                 Row {
                     property real displayedPage:again.page
                     x:-displayedPage*slider.width
-                    Behavior on displayedPage {enabled:!Theme.reducedMotion;NumberAnimation {duration:255;easing.type:Easing.OutCubic}}
+                    Behavior on displayedPage {enabled:Theme.motion;NumberAnimation {duration:255;easing.type:Easing.OutCubic}}
                     Repeater {
                         model:again.pages
                         Grid {
@@ -467,6 +475,7 @@ Flickable {
                                     onClicked:app.perform(modelData)
                                     onVisualFocusChanged:if(visualFocus)feed.revealControl(tile)
                                     background:Rectangle {
+                                        Behavior on color {enabled:Theme.motion;ColorAnimation {duration:Theme.feedbackDuration;onDurationChanged:if(duration===0 && running)complete()}}
                                         color:tile.hovered ? Qt.alpha(Theme.accent,.14) : Theme.surface
                                         radius:10
                                         border.color:tile.visualFocus ? Theme.accent : Theme.line
@@ -497,8 +506,8 @@ Flickable {
                                             y:again.compactTiles ? parent.height-height-8 : (parent.height-height)/2
                                             width:Math.max(1,parent.width-x-10)
                                             spacing:5
-                                            T {width:parent.width;text:tile.modelData.title || "";font.weight:Font.DemiBold;font.pixelSize:again.compactTiles ? 12 : 13;color:again.compactTiles ? "white" : Theme.text}
-                                            T {width:parent.width;text:tile.modelData.subtitle || "";visible:!again.compactTiles && !!text;font.pixelSize:11;color:Theme.muted}
+                                            TextLink {width:parent.width;text:tile.modelData.title || "";font.weight:Font.DemiBold;font.pixelSize:again.compactTiles ? 12 : 13;textColor:again.compactTiles ? "white" : Theme.text;onClicked:app.openDetails(tile.modelData)}
+                                            ArtistCredit {width:parent.width;app:feed.app;entry:tile.modelData;visible:!again.compactTiles;pixelSize:11}
                                         }
                                     }
                                 }

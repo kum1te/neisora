@@ -21,6 +21,11 @@ ComboBox {
         background:Rectangle {radius:8;color:option.highlighted ? Qt.alpha(Theme.accent,.08) : "transparent"}
     }
     popup:Popup {
+        opacity:0
+        onAboutToShow:if(!Theme.motion)opacity=1
+        onClosed:opacity=0
+        enter:Transition {enabled:Theme.motion;NumberAnimation {property:"opacity";to:1;duration:Theme.feedbackDuration;onDurationChanged:if(duration===0 && running)complete()}}
+        exit:Transition {enabled:Theme.motion;NumberAnimation {property:"opacity";to:0;duration:Theme.exitDuration;onDurationChanged:if(duration===0 && running)complete()}}
         y:control.height+8;width:control.width;padding:5
         implicitHeight:Math.min(300,options.contentHeight)+10
         background:Rectangle {radius:12;color:control.panelColor;border.width:1;border.color:Theme.line}

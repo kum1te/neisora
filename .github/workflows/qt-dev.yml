@@ -103,6 +103,7 @@ jobs:
         run: |
           python3 tools/qt-exit-check.py target/debug/neisora-qt
           python3 tools/qt-sound-check.py target/debug/neisora-qt
+          python3 tools/qt-catalog-check.py target/debug/neisora-qt
           python3 tools/qt-update-check.py target/debug/neisora-qt
           python3 tools/qt-multi-check.py target/debug/neisora-qt
           python3 tools/qt-multi-playback-check.py target/debug/neisora-qt
@@ -135,11 +136,11 @@ jobs:
         with:
           name: neisora-${{ matrix.platform }}
           path: |
-            neisora-2.1.0-alpha.7-*.tar.gz
-            neisora-2.1.0-alpha.7-*.exe
-            neisora-2.1.0-alpha.7-*.zip
-            neisora-2.1.0-alpha.7-*.AppImage
-            neisora-2.1.0-alpha.7-*.dmg
+            neisora-2.1.0-alpha.8-*.tar.gz
+            neisora-2.1.0-alpha.8-*.exe
+            neisora-2.1.0-alpha.8-*.zip
+            neisora-2.1.0-alpha.8-*.AppImage
+            neisora-2.1.0-alpha.8-*.dmg
           if-no-files-found: error
           compression-level: 0
           retention-days: 14

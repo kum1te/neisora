@@ -45,6 +45,7 @@ ItemDelegate {
         x:row.selectionInset;width:row.width-row.extraWidth-row.selectionInset;height:row.height
         radius:row.queued ? 8 : 9
         color:row.playing ? Qt.alpha(Theme.accent,Theme.frosted ? .16 : .05) : row.dropTarget ? Qt.alpha(Theme.accent,.07) : row.bodyHovered ? Theme.frosted && !row.queued ? Qt.alpha(Theme.accent,.08) : row.queued ? "#06ffffff" : "#05ffffff" : "transparent"
+        Behavior on color {enabled:Theme.motion && row.visible;ColorAnimation {duration:Theme.feedbackDuration;onDurationChanged:if(duration===0 && running)complete()}}
         Rectangle {x:0;y:8;width:2;height:parent.height-16;color:Theme.accent;visible:row.queued && row.playing && Theme.frosted}
     }
     Rectangle {width:parent.width;height:2;color:Theme.accent;visible:row.dropTarget}
@@ -65,8 +66,8 @@ ItemDelegate {
         ColumnLayout {
             Layout.fillWidth:true;Layout.minimumWidth:0;spacing:row.queued ? 5 : 4
             transform:Translate {y:!row.queued && !row.isLocal ? -.5 : 0}
-            T {objectName:"trackTitle-"+row.entry.key;Layout.fillWidth:true;Layout.preferredHeight:row.queued ? 14 : 15;verticalAlignment:Text.AlignVCenter;text:row.entry.title || "";color:row.playing ? Theme.accent : Theme.text;font.pixelSize:row.queued ? 12 : 13;font.weight:Font.Medium}
-            T {Layout.fillWidth:true;Layout.preferredHeight:row.queued ? 12 : 13;verticalAlignment:Text.AlignVCenter;text:row.descriptionText;font.pixelSize:row.queued ? 10 : 11;color:row.queued && !Theme.frosted ? "#6f6979" : Theme.muted}
+            TextLink {enabled:!row.selecting;onClicked:row.app.openDetails(row.entry);objectName:"trackTitle-"+row.entry.key;Layout.fillWidth:true;Layout.preferredHeight:row.queued ? 14 : 15;text:row.entry.title || "";textColor:row.playing ? Theme.accent : Theme.text;font.pixelSize:row.queued ? 12 : 13;font.weight:Font.Medium}
+            ArtistCredit {Layout.fillWidth:true;Layout.preferredHeight:row.queued ? 12 : 13;app:row.app;entry:row.entry;linksEnabled:!row.selecting;fallbackText:row.descriptionText;suffix:row.queued && row.entry.manual ? Theme.t(" · Добавлено тобой") : "";pixelSize:row.queued ? 10 : 11;textColor:row.queued && !Theme.frosted ? "#6f6979" : Theme.muted}
         }
         Rectangle {visible:row.queued && !!row.entry.selected;Layout.preferredWidth:5;Layout.preferredHeight:5;radius:2.5;color:Theme.accent}
         T {visible:!row.queued;Layout.rightMargin:app.compact ? 0 : 15;text:row.entry.duration || "";font.pixelSize:app.compact ? 9 : 10;color:Theme.frosted ? Theme.muted : "#5d5e69"}
@@ -96,6 +97,7 @@ ItemDelegate {
         sourceComponent:Row {spacing:2
             visible:row.queued && !row.selecting && !row.entry.selected
             opacity:row.hovered || row.activeFocus || removeQueued.activeFocus || grip.activeFocus || dragMouse.pressed ? 1 : 0
+            Behavior on opacity {enabled:Theme.motion && row.visible;NumberAnimation {duration:Theme.feedbackDuration;onDurationChanged:if(duration===0 && running)complete()}}
             enabled:opacity>0
             IconButton {id:removeQueued;objectName:"queueRemove"+row.entry.index;implicitWidth:24;implicitHeight:30;buttonRadius:4;hoverBackground:false;focusOutlineWidth:1;focusOutlineOffset:1;iconSize:15;glyph:"close";text:Theme.t("Убрать из очереди");opacity:hovered || activeFocus ? 1 : .6;onClicked:backend.command("remove-queued",{positions:[row.entry.index],generation:row.entry.generation})}
             IconButton {id:grip;objectName:row.queued ? "queueGrip"+row.entry.index : "";visible:row.entry.index>app.vm.queueIndex;implicitWidth:24;implicitHeight:30;buttonRadius:4;hoverBackground:false;focusOutlineWidth:1;focusOutlineOffset:1;iconSize:16;glyph:"grip";text:Theme.t("Перетащить: ")+(row.entry.title || Theme.t("трек"));opacity:hovered || activeFocus ? 1 : .6

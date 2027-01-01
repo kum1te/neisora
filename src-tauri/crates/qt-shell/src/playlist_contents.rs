@@ -99,6 +99,13 @@ impl Backend {
                 .get(index.parse::<usize>().ok()?)
                 .cloned();
         }
+        if key.starts_with("ban:") {
+            let search = self.ban_search.lock().unwrap();
+            return (search.account == self.api.session_generation()
+                && search.request == self.ban_request.load(Ordering::Acquire))
+            .then(|| search.catalog.get(key).cloned())
+            .flatten();
+        }
         self.catalog.lock().unwrap().get(key).cloned()
     }
     pub(super) async fn contents_command(

@@ -239,3 +239,20 @@ Keep logs, screenshots, audio fixtures, installers, runtime downloads, profiles 
 credentials out of Git (`artifacts/`, `release/` and runtime directories are ignored).
 Preserve the project's GPL-3.0-only license and bundled dependency notices. Finish with an
 accurate summary of behavior, tests and remaining platform/hardware verification.
+
+### Catalog navigation and settings ban search
+
+Keep search filters provider-side and preserve the provider's ranking. Do not
+append an independent songs search to unfiltered results. Search continuation
+requests belong to `search`, with their query/filter, never `browse`.
+Infer album/artist types from browse IDs only, not video-ID prefixes.
+Keep visible credit browse IDs through sanitized history/checkpoints, without
+persisting arbitrary endpoints. Title/credit navigation must not start audio,
+replace the queue or report listening. Missing credit IDs lead to artist search.
+
+The ban picker has its own request/account-bound catalog and native presentation
+generation. Do not reuse the feed catalog or trust UI-supplied item metadata.
+Run `tools/qt-catalog-check.py` with the ui-fixtures development build for QML,
+stale presentation, panel reversal and reduced-motion checks. Its captures use
+the complete native scene (including Popup overlays) and await save completion;
+capturing `scene` alone omits dialogs. See [SEARCH.md](SEARCH.md).

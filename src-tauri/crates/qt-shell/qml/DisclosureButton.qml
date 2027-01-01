@@ -10,7 +10,8 @@ Button {
     property color textColor:Theme.text
     padding:0;implicitHeight:contentItem.implicitHeight
     contentItem:RowLayout {spacing:4
-        Shape {Layout.preferredWidth:10;Layout.preferredHeight:10;rotation:control.expanded ? 90 : 0;preferredRendererType:Shape.GeometryRenderer
+        Shape {Behavior on rotation {enabled:Theme.motion;NumberAnimation {duration:Theme.enterDuration;onDurationChanged:if(duration===0 && running)complete();easing.type:Easing.OutCubic}}
+            Layout.preferredWidth:10;Layout.preferredHeight:10;rotation:control.expanded ? 90 : 0;preferredRendererType:Shape.GeometryRenderer
             ShapePath {strokeWidth:0;fillColor:control.textColor;startX:1;startY:0
                 PathLine {x:9;y:5} PathLine {x:1;y:10} PathLine {x:1;y:0}
             }

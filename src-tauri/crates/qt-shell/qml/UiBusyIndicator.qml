@@ -21,7 +21,7 @@ BusyIndicator {
         opacity:control.running ? 1 : 0
         RotationAnimator on rotation {
             from:0;to:360;duration:1000;loops:Animation.Infinite
-            running:control.running && control.painted
+            running:control.running && control.painted && Theme.motion
         }
     }
 }

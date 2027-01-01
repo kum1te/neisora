@@ -2,6 +2,16 @@ use super::*;
 use std::time::{Duration, Instant};
 
 const AGAIN: &str = "Послушать ещё раз";
+fn credit_item(credit: &neisora_core::model::Credit, kind: &str) -> Option<Item> {
+    if !credit.valid() || (kind == "album") != credit.id.starts_with("MPRE") {
+        return None;
+    }
+    let mut item = neisora_core::model::parse_item(
+        &json!({"musicTwoRowItemRenderer":{"title":credit.name,"navigationEndpoint":credit.endpoint()}}),
+    )?;
+    item.kind = kind.into();
+    Some(item)
+}
 
 // Only suppress dedicated video shelves. Mixed music recommendations, search
 // and playlists can legitimately contain a video as the only available track.
@@ -241,7 +251,11 @@ impl Backend {
             (feed.request, feed.account, endpoint, feed.sections)
         };
         self.view_state(request, json!({"moreLoading":true}));
-        let result = self.api.browse(endpoint.clone()).await;
+        let result = if endpoint.get("search").is_some() {
+            self.api.search_more(endpoint.clone()).await
+        } else {
+            self.api.browse(endpoint.clone()).await
+        };
         let mut active = self.feed_state.lock().unwrap();
         let Some(feed) = active.as_mut().filter(|f| {
             f.request == request
@@ -333,6 +347,37 @@ impl Backend {
         } else {
             action
         };
+        let action = if action == "details" {
+            let key = args["key"].as_str().unwrap_or_default();
+            if key == "current"
+                && args["generation"] != self.owner.playback_generation().to_string()
+            {
+                return Ok(());
+            }
+            let mut item = self.item_for_key(key).ok_or("Список обновился")?;
+            if let Some(index) = args["artist"].as_u64() {
+                let credit = item
+                    .artist_links
+                    .get(index as usize)
+                    .ok_or("У артиста пока нет страницы")?;
+                item = credit_item(credit, "artist").ok_or("У артиста пока нет страницы")?;
+            } else if args["album"] == true {
+                item = credit_item(
+                    item.album_link.as_ref().ok_or("У трека пока нет альбома")?,
+                    "album",
+                )
+                .ok_or("У трека пока нет альбома")?;
+            }
+            let target = if item.kind == "song" {
+                "track"
+            } else {
+                "browse"
+            };
+            args = json!({"entry":item});
+            target
+        } else {
+            action
+        };
         if action == "browse" && args.get("entry").is_none() {
             let item = self
                 .catalog
@@ -414,6 +459,59 @@ impl Backend {
         } else {
             self.load_feed(&target.action, target.args, request).await
         }
+    }
+    async fn track_page(&self, mut item: Item, account: u64) -> Result<Feed, String> {
+        if item.artist_links.is_empty() && item.source.as_deref() != Some("local") {
+            // Metadata only: opening a page never starts audio or reports a play.
+            if let Ok(data) = self.api.request_for_track_page(&item.id, account).await {
+                if let Some(mut found) = neisora_core::model::queue(&data, &item.endpoint)
+                    .and_then(|q| q.items.into_iter().find(|i| i.id == item.id))
+                {
+                    if found.image.is_empty() {
+                        found.image = item.image.clone()
+                    }
+                    item = found;
+                }
+            }
+        }
+        if self.api.session_generation() != account {
+            return Err("Сессия изменилась".into());
+        }
+        let mut sections = vec![neisora_core::model::Section {
+            title: "Трек".into(),
+            subtitle: String::new(),
+            items: vec![item.clone()],
+        }];
+        if let Some(album) = item
+            .album_link
+            .as_ref()
+            .and_then(|c| credit_item(c, "album"))
+        {
+            sections.push(neisora_core::model::Section {
+                title: "Альбом".into(),
+                subtitle: String::new(),
+                items: vec![album],
+            });
+        }
+        let artists: Vec<_> = item
+            .artist_links
+            .iter()
+            .filter_map(|c| credit_item(c, "artist"))
+            .collect();
+        if !artists.is_empty() {
+            sections.push(neisora_core::model::Section {
+                title: "Артисты".into(),
+                subtitle: String::new(),
+                items: artists,
+            })
+        }
+        Ok(Feed {
+            title: item.title,
+            collection: None,
+            sections,
+            continuation: None,
+            authenticated: self.api.authenticated().await,
+        })
     }
     async fn home_feed(&self, account: u64, authenticated: bool) -> Result<Feed, String> {
         let turn = self.navigation.lock().unwrap().home_turn;
@@ -543,7 +641,9 @@ impl Backend {
                         "YouTube Music".to_owned()
                     };
                     self.view_state(request,json!({"page":page,"title":heading,"loading":true,"status":"Ищем музыку…","sections":[]}));
-                    let result = self.api.search(query).await;
+                    let filter = serde_json::from_value(args["filter"].clone()).unwrap_or_default();
+                    self.view_state(request, json!({"searchQuery":query,"searchFilter":filter}));
+                    let result = self.api.search_filtered(query, filter).await;
                     if page == "collection" {
                         if let Ok(feed) = &result {
                             if !feed.title.is_empty() {
@@ -552,6 +652,13 @@ impl Backend {
                         }
                     }
                     (page, heading, result)
+                }
+                "track" => {
+                    let item: Item = serde_json::from_value(args["entry"].clone())
+                        .map_err(|_| "Трек уже обновился")?;
+                    let title = item.title.clone();
+                    self.view_state(request,json!({"page":"track","title":title,"loading":true,"status":"Открываем трек…","sections":[]}));
+                    ("track", title, self.track_page(item, account).await)
                 }
                 "browse" => {
                     let item: Item = serde_json::from_value(args["entry"].clone())
@@ -875,4 +982,16 @@ mod tests {
             Some(false)
         );
     }
+}
+
+#[test]
+fn credit_navigation_uses_only_provider_browse_ids() {
+    let credit = neisora_core::model::Credit {
+        id: "UCsynthetic".into(),
+        name: "Synthetic artist".into(),
+    };
+    let artist = credit_item(&credit, "artist").unwrap();
+    assert_eq!(artist.id, credit.id);
+    assert_eq!(artist.kind, "artist");
+    assert!(neisora_core::model::watch_payload(&artist.endpoint).is_none());
 }

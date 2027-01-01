@@ -103,7 +103,7 @@ fn present(item: &Item, key: &str) -> Value {
             .and_then(|v| v["playlistId"].as_str().map(str::to_owned))
             .or_else(|| item.id.strip_prefix("VL").map(str::to_owned))
     };
-    json!({"artists":bans::artists(&item.subtitle),"playlist":playlist,"key":key,"id":item.id,"title":item.title,"subtitle":item.subtitle,"image":image,"kind":item.kind,"duration":item.duration,"source":item.source,"liked":item.liked,"manual":item.manual,"available":item.available,"setVideoId":item.set_video_id,"opensPlayback":item.source.as_deref()==Some("local") || neisora_core::model::watch_payload(&item.endpoint).is_some(),"playable":item.kind == "song" || item.play.is_some()})
+    json!({"artistLinks":item.artist_links,"albumLink":item.album_link,"artists":if item.artist_links.is_empty(){bans::artists(&item.subtitle)}else{item.artist_links.iter().map(|c|c.name.clone()).collect()},"playlist":playlist,"key":key,"id":item.id,"title":item.title,"subtitle":item.subtitle,"image":image,"kind":item.kind,"duration":item.duration,"source":item.source,"liked":item.liked,"manual":item.manual,"available":item.available,"setVideoId":item.set_video_id,"opensPlayback":item.source.as_deref()==Some("local") || neisora_core::model::watch_payload(&item.endpoint).is_some(),"playable":item.kind == "song" || item.play.is_some()})
 }
 #[derive(Default)]
 struct Catalog {
@@ -159,6 +159,8 @@ struct Backend {
     wallpaper_theme: Mutex<Option<neisora_core::appearance::Theme>>,
     audio_busy: AtomicBool,
     bans: Mutex<bans::List>,
+    ban_search: Mutex<bans::Search>,
+    ban_request: AtomicU64,
     listening_busy: AtomicBool,
     history_check: AtomicU64,
     history_head: Mutex<Option<(u64, String)>>,
@@ -377,6 +379,7 @@ impl Backend {
             | "update-install" => {
                 return self.update_command(&action, &args).await;
             }
+            "ban-search" => return self.search_bans(&args, intent).await,
             "ban-track" | "ban-artist" | "unban-track" | "enable-bans" => {
                 return self.change_bans(&action, &args, intent).await
             }
@@ -775,7 +778,16 @@ impl Backend {
             "artwork" => {
                 let raw = args["image"].as_str().unwrap_or_default();
                 let cached = self.catalog.lock().unwrap().by_image(raw).cloned();
-                let item = cached.or_else(|| self.owner.find_item(|item| image_key(item) == raw));
+                let item = cached
+                    .or_else(|| {
+                        self.ban_search
+                            .lock()
+                            .unwrap()
+                            .catalog
+                            .by_image(raw)
+                            .cloned()
+                    })
+                    .or_else(|| self.owner.find_item(|item| image_key(item) == raw));
                 if let Some(item) = item {
                     self.image_sized(&item, args["large"].as_bool() == Some(true));
                     self.preview_cover(&item);
@@ -937,6 +949,7 @@ extern "C" fn dispatch(data: *const c_char, length: usize) {
     let is_feed = matches!(
         action.as_str(),
         "home"
+            | "details"
             | "search"
             | "browse"
             | "overview"
@@ -992,7 +1005,9 @@ extern "C" fn dispatch(data: *const c_char, length: usize) {
             | "follow-wallpaper"
             | "visualizer-preferences"
     );
-    let request = if action == "visualizer-active" {
+    let request = if action == "ban-search" {
+        this.ban_request.fetch_add(1, Ordering::AcqRel) + 1
+    } else if action == "visualizer-active" {
         this.visualizer_revision.fetch_add(1, Ordering::AcqRel) + 1
     } else if action == "seek" {
         // Register while checking the owner under the same short lock: an old
@@ -1033,6 +1048,9 @@ extern "C" fn dispatch(data: *const c_char, length: usize) {
     };
     if action == "playlist-pick" || action == "playlist-tracks" {
         this.contents_context.store(request, Ordering::Release);
+    }
+    if action == "ban-search" {
+        this.ban_state(request,account,json!({"banResults":[],"banSearchLoading":!args["query"].as_str().unwrap_or_default().trim().is_empty(),"banSearchError":"","banSearchDone":false}));
     }
     if is_contents {
         publish(json!({"type":"state","choicesGeneration":request.to_string(),"state":{}}));
@@ -1294,6 +1312,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         owner: Arc::new(QueueOwner::default()),
         artwork: Arc::new(Artwork::new(directory.clone())?),
         catalog: Mutex::new(Catalog::default()),
+        ban_search: Mutex::new(bans::Search::default()),
+        ban_request: AtomicU64::new(0),
         discord: discord::Discord::new(&directory, &runtime),
         stats: statistics::Stats::new(
             directory.clone(),

@@ -14,7 +14,15 @@ Dialog {
     padding:1
     clip:true
     modal:true
-    Overlay.modal:Rectangle {color:"#99000000"}
+    opacity:0
+    Overlay.modal:Rectangle {color:"#99000000";Behavior on opacity {enabled:Theme.motion;NumberAnimation {duration:Theme.feedbackDuration}}}
     background:Rectangle {radius:22;color:Theme.surface;border.width:1;border.color:Theme.line}
+    enter:Transition {
+        enabled:Theme.motion
+        NumberAnimation {property:"opacity";to:1;duration:Theme.enterDuration;onDurationChanged:if(duration===0 && running)complete();easing.type:Easing.OutCubic}
+    }
+    exit:Transition {enabled:Theme.motion;NumberAnimation {property:"opacity";to:0;duration:Theme.exitDuration;onDurationChanged:if(duration===0 && running)complete();easing.type:Easing.OutCubic}}
+    onAboutToShow:if(!Theme.motion)opacity=1
+    onClosed:opacity=0
     onOpened:if(initialFocusItem && initialFocusItem.visible && initialFocusItem.enabled)initialFocusItem.forceActiveFocus(Qt.PopupFocusReason)
 }

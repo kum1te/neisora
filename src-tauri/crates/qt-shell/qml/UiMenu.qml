@@ -20,6 +20,9 @@ Menu {
         }
         Rectangle {anchors.fill:parent;radius:12;color:Theme.surface;border.width:1;border.color:Theme.line}
     }
+    opacity:0
+    enter:Transition {enabled:Theme.motion;NumberAnimation {property:"opacity";to:1;duration:Theme.feedbackDuration;onDurationChanged:if(duration===0 && running)complete();easing.type:Easing.OutCubic}}
+    exit:Transition {enabled:Theme.motion;NumberAnimation {property:"opacity";to:0;duration:Theme.exitDuration;onDurationChanged:if(duration===0 && running)complete();easing.type:Easing.OutCubic}}
     delegate: UiMenuItem {}
     readonly property var shellWindow:parent ? parent.Window.window : null
     function openBelow(anchor,gap) {
@@ -32,10 +35,11 @@ Menu {
     }
     closePolicy:Popup.CloseOnPressOutside | Popup.CloseOnEscape
     onAboutToShow:{
+        if(!Theme.motion)opacity=1
         if(shellWindow && "contextMenu" in shellWindow){
             if(shellWindow.contextMenu!==control)shellWindow.dismissContextMenus()
             shellWindow.contextMenu=control
         }
     }
-    onClosed:if(shellWindow && "contextMenu" in shellWindow && shellWindow.contextMenu===control)shellWindow.contextMenu=null
+    onClosed:{opacity=0;if(shellWindow && "contextMenu" in shellWindow && shellWindow.contextMenu===control)shellWindow.contextMenu=null}
 }
