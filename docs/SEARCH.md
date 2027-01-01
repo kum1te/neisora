@@ -2,7 +2,8 @@
 
 `app-core::search` sends one WEB_REMIX search request for the selected category.
 The unfiltered response keeps YouTube Music's ordering; it is not supplemented
-with another independently ranked songs response. The user's Music context,
+with another independently ranked songs response. Artwork matching and the
+playlist track picker explicitly request Songs instead of the mixed catalog. The user's Music context,
 locale and account are owned by `Api`, as for browse. Spelling correction remains
 with the provider. Personal ranking can differ between clients/accounts.
 

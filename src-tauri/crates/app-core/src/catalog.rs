@@ -215,7 +215,9 @@ impl Cache {
                     .ok()?;
                 Some(model::search_feed(&data, false))
             } else {
-                api.search(query).await.ok()
+                api.search_filtered(query, crate::search::Filter::Songs)
+                    .await
+                    .ok()
             };
             if let Some(feed) = feed {
                 let found = feed

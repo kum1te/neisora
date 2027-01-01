@@ -288,7 +288,10 @@ impl Backend {
             self.api.browse(endpoint).await
         } else if action == "playlist-search" {
             self.api
-                .search(args["query"].as_str().unwrap_or_default().into())
+                .search_filtered(
+                    args["query"].as_str().unwrap_or_default().into(),
+                    neisora_core::search::Filter::Songs,
+                )
                 .await
         } else {
             self.api.library("playlists".into()).await
